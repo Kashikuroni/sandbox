@@ -22,8 +22,27 @@ pub struct Instance {
     pub created: String,
     pub tables: [u64; 2],
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ManagedResources {
+    pub engine: String,
+    pub containers: std::collections::BTreeMap<String, String>,
+    pub volumes: Vec<String>,
+    pub networks: Vec<String>,
+    pub checked: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DatabaseEndpoint {
+    pub ports: [u16; 3],
+    pub hosts: [String; 3],
+    pub network: String,
+    pub aliases: [String; 2],
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Saved {
+    #[serde(default)]
+    pub managed: std::collections::BTreeMap<String, ManagedResources>,
+    #[serde(default)]
+    pub endpoint: Option<DatabaseEndpoint>,
     pub active: Option<Instance>,
     pub pending: Option<Instance>,
     pub retired: Vec<Instance>,

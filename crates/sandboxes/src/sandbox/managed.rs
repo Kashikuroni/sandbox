@@ -1,0 +1,449 @@
+//! Positive resource identification. Broad owner/project selectors never authorize mutations.
+use super::*;
+use crate::sandbox_store::ManagedResources;
+use sandbox_platform::docker_connection::Connection;
+impl Manager {
+    pub(super) fn docker(&self) -> Result<Docker> {
+        let Some((catalog, _, _)) = &self.store.scope else {
+            return Ok(self.docker.clone());
+        };
+        // Shared catalog connection serializes persistence; identity is always checked on reconnect.
+        let mut connection: Option<Connection> = catalog.setting("docker_connection")?;
+        if connection.is_none() {
+            connection = Some(Connection::discover()?);
+            catalog.save_setting("docker_connection", &connection)?;
+        }
+        let connection = connection.unwrap();
+        connection.verify()?;
+        Ok(connection.docker())
+    }
+    pub(super) fn inspect(&self, kind: &str, name: &str) -> Result<Value> {
+        let format = if kind == "container" {
+            "{{json (dict)}}" // replaced below: only necessary fields; never capture Config.Env
+        } else {
+            "{{json .}}"
+        };
+        let format = if kind == "container" {
+            r#"{"Id":{{json .Id}},"Name":{{json .Name}},"Labels":{{json .Config.Labels}},"Image":{{json .Config.Image}},"Mounts":{{json .Mounts}},"Networks":{{json .NetworkSettings.Networks}},"Ports":{{json .NetworkSettings.Ports}},"Bindings":{{json .HostConfig.PortBindings}}}"#
+        } else {
+            format
+        };
+        let raw = self.docker()?.capture(
+            &strings(&[kind, "inspect", "--format", format, name]),
+            &Default::default(),
+            &self.cancel,
+            SHORT,
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+    pub(super) fn inventory(&self, kind: &str) -> Result<Vec<String>> {
+        let args = if kind == "container" {
+            strings(&["ps", "-a", "--format", "{{.Names}}"])
+        } else {
+            strings(&[kind, "ls", "--format", "{{.Name}}"])
+        };
+        Ok(self
+            .docker()?
+            .capture(&args, &Default::default(), &self.cancel, SHORT)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+    pub(super) fn verify_database_compose(&self, instance: &Instance) -> Result<()> {
+        let document: Value = serde_json::from_slice(&fs::read(self.store.compose(instance)?)?)?;
+        let services = document["services"]
+            .as_object()
+            .context("Invalid database Compose")?;
+        ensure!(
+            services.len() == 2
+                && services.contains_key("mysql")
+                && services.contains_key("clickhouse"),
+            "Legacy mixed Compose is inactive. Database resources require migration; it will not be executed."
+        );
+        for service in ["mysql", "clickhouse"] {
+            ensure!(
+                services[service]["container_name"] == self.store.container(instance, service),
+                "Unexpected database container identity"
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn classify_resources(&self) -> Result<()> {
+        self.classify_extra(None)
+    }
+    fn classify_extra(&self, extra: Option<&Instance>) -> Result<()> {
+        let docker = self.docker()?;
+        let engine = docker
+            .output(&strings(&["info", "--format", "{{.ID}}"]), SHORT)?
+            .trim()
+            .to_owned();
+        let names = self.inventory("container")?;
+        let volumes = self.inventory("volume")?;
+        let mut saved = self.store.load()?;
+        let mut instances: Vec<_> = saved
+            .active
+            .iter()
+            .chain(saved.pending.iter())
+            .chain(saved.retired.iter())
+            .cloned()
+            .collect();
+        if let Some(extra) = extra
+            && !instances.iter().any(|i| i.id == extra.id)
+        {
+            instances.push(extra.clone());
+        }
+        for instance in instances {
+            let mut resources = ManagedResources {
+                engine: engine.clone(),
+                checked: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
+            };
+            for (i, role) in ["mysql", "clickhouse"].iter().enumerate() {
+                let name = self.store.container(&instance, role);
+                let volume = self.store.volume(&instance, i);
+                if volumes.contains(&volume) {
+                    let value = self.inspect("volume", &volume)?;
+                    ensure!(
+                        value["Labels"][OWNER_LABEL] == self.store.owner
+                            && value["Labels"][INSTANCE_LABEL] == instance.id,
+                        "Database volume ownership is ambiguous; migration needs review"
+                    );
+                    resources.volumes.push(volume.clone());
+                }
+                if !names.contains(&name) {
+                    continue;
+                }
+                let value = self.inspect("container", &name)?;
+                ensure!(
+                    database_container(&value, &self.store.owner, &instance.id, role, &volume),
+                    "Resource {name} is ambiguous; no resources have been changed"
+                );
+                resources.containers.insert(
+                    role.to_string(),
+                    value["Id"].as_str().context("Missing container ID")?.into(),
+                );
+                if let Some(nets) = value["Networks"].as_object() {
+                    for net in nets.keys() {
+                        let inspected = self.inspect("network", net)?;
+                        if inspected["Labels"][OWNER_LABEL] == self.store.owner
+                            && inspected["Labels"][INSTANCE_LABEL] == instance.id
+                            && !resources.networks.contains(net)
+                        {
+                            resources.networks.push(net.clone());
+                        }
+                    }
+                }
+            }
+            for suffix in ["extract", "prepare", "space"] {
+                let name = self.store.container(&instance, suffix);
+                if names.contains(&name) {
+                    let value = self.inspect("container", &name)?;
+                    ensure!(
+                        restore_helper(
+                            &value,
+                            &self.store.owner,
+                            &instance.id,
+                            &self.store.volume(&instance, 0)
+                        ),
+                        "Restore helper ownership is ambiguous"
+                    );
+                    resources.containers.insert(
+                        format!("helper:{suffix}"),
+                        value["Id"].as_str().context("Helper ID missing")?.into(),
+                    );
+                }
+            }
+            saved.managed.insert(instance.id.clone(), resources);
+        }
+        self.store.save(&saved)
+    }
+    pub(super) fn remove_database_resources(&self, instance: &Instance) -> Result<()> {
+        self.classify_extra(Some(instance))?;
+        let saved = self.store.load()?;
+        let resources = saved
+            .managed
+            .get(&instance.id)
+            .context("Database resources have not been verified")?;
+        // Reject external volume consumers before removing any DB container.
+        for volume in &resources.volumes {
+            let users = self.docker()?.output(
+                &strings(&["ps", "-aq", "--filter", &format!("volume={volume}")]),
+                SHORT,
+            )?;
+            ensure!(
+                users.lines().filter(|s| !s.is_empty()).all(|user| resources
+                    .containers
+                    .values()
+                    .any(|known| known.starts_with(user))),
+                "Volume {volume} is used by an external container; database resources were kept"
+            );
+        }
+        // Recheck exact IDs immediately before mutating. Docker refuses volumes still in use.
+        for (role, id) in &resources.containers {
+            let value = self.inspect("container", id)?;
+            let volume = self
+                .store
+                .volume(instance, if role == "mysql" { 0 } else { 1 });
+            ensure!(
+                if role.starts_with("helper:") {
+                    restore_helper(
+                        &value,
+                        &self.store.owner,
+                        &instance.id,
+                        &self.store.volume(instance, 0),
+                    )
+                } else {
+                    database_container(&value, &self.store.owner, &instance.id, role, &volume)
+                },
+                "Database ownership changed"
+            );
+            self.docker()?.output(&strings(&["rm", "-f", id]), SHORT)?;
+        }
+        for volume in &resources.volumes {
+            let value = self.inspect("volume", volume)?;
+            ensure!(
+                value["Labels"][OWNER_LABEL] == self.store.owner
+                    && value["Labels"][INSTANCE_LABEL] == instance.id,
+                "Volume ownership changed; it was kept"
+            );
+            let users = self.docker()?.output(
+                &strings(&["ps", "-aq", "--filter", &format!("volume={volume}")]),
+                SHORT,
+            )?;
+            ensure!(
+                users.trim().is_empty(),
+                "Volume {volume} is used by another container; it was kept"
+            );
+            self.docker()?
+                .output(&strings(&["volume", "rm", volume]), SHORT)?;
+        }
+        // Shared networks and all legacy application-data are deliberately retained.
+        for network in &resources.networks {
+            let value = self.inspect("network", network)?;
+            if value["Containers"]
+                .as_object()
+                .is_some_and(|v| v.is_empty())
+                && value["Labels"][INSTANCE_LABEL] == instance.id
+                && value["Labels"][OWNER_LABEL] == self.store.owner
+            {
+                self.docker()?
+                    .output(&strings(&["network", "rm", network]), SHORT)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn remember_endpoint(&self, instance: &Instance) -> Result<()> {
+        let mut saved = self.store.load()?;
+        if saved.endpoint.is_some() {
+            return Ok(());
+        }
+        let mut endpoint = crate::sandbox_store::DatabaseEndpoint::default();
+        for (index, role, port) in [
+            (0, "mysql", "3306/tcp"),
+            (1, "clickhouse", "8123/tcp"),
+            (2, "clickhouse", "9000/tcp"),
+        ] {
+            let value = self.inspect("container", &self.store.container(instance, role))?;
+            let bindings = value["Ports"][port]
+                .as_array()
+                .or_else(|| value["Bindings"][port].as_array())
+                .context("Database port is not published")?;
+            let binding = bindings
+                .iter()
+                .find(|b| b["HostIp"] == "127.0.0.1")
+                .or(bindings.first())
+                .context("No published address")?;
+            endpoint.ports[index] = binding["HostPort"]
+                .as_str()
+                .context("Port missing")?
+                .parse()?;
+            if endpoint.ports[index] == 0 {
+                endpoint.ports[index] = instance.ports[index];
+            }
+            ensure!(
+                endpoint.ports[index] > 0,
+                "Database port has not been allocated"
+            );
+            endpoint.hosts[index] = binding["HostIp"]
+                .as_str()
+                .context("Host address missing")?
+                .to_string();
+            if index == 0 {
+                endpoint.network = value["Networks"]
+                    .as_object()
+                    .and_then(|n| n.keys().next())
+                    .context("Database network missing")?
+                    .clone();
+            }
+            if index < 2 {
+                let network = &value["Networks"][&endpoint.network];
+                // Prefer the legacy service alias, which external projects may already use.
+                endpoint.aliases[index] = network["Aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find(|a| !a.starts_with("sp-"))
+                    .unwrap_or(role)
+                    .to_string();
+            }
+        }
+        saved.endpoint = Some(endpoint);
+        self.store.save(&saved)
+    }
+    pub(super) fn adopt_endpoint(&self, instance: &mut Instance, old: &Instance) -> Result<()> {
+        self.remember_endpoint(old)?;
+        let saved = self.store.load()?;
+        let target = saved.endpoint.as_ref().context("No stable endpoint")?;
+        self.classify_resources()?;
+        let resources = self.store.load()?;
+        let previous = resources
+            .managed
+            .get(&old.id)
+            .context("Previous databases not verified")?;
+        for id in previous.containers.values() {
+            self.docker()?.output(
+                &strings(&["stop", "--time", "20", id]),
+                Duration::from_secs(45),
+            )?;
+        }
+        // Candidate has already passed validation on temporary ports. Recreate only its containers.
+        let candidate = resources
+            .managed
+            .get(&instance.id)
+            .context("Candidate databases not verified")?;
+        for id in candidate.containers.values() {
+            self.docker()?.output(&strings(&["rm", "-f", id]), SHORT)?;
+        }
+        for network in &candidate.networks {
+            let value = self.inspect("network", network)?;
+            if value["Labels"][OWNER_LABEL] == self.store.owner
+                && value["Labels"][INSTANCE_LABEL] == instance.id
+                && value["Containers"]
+                    .as_object()
+                    .is_some_and(|c| c.is_empty())
+            {
+                self.docker()?
+                    .output(&strings(&["network", "rm", network]), SHORT)?;
+            }
+        }
+        instance.ports = target.ports;
+        instance.dynamic_ports = false;
+        self.write_config(instance, None)?;
+        let mut document: Value =
+            serde_json::from_slice(&fs::read(self.store.compose(instance)?)?)?;
+        document["networks"]["default"] = json!({"external":true,"name":target.network});
+        for (index, role) in ["mysql", "clickhouse"].iter().enumerate() {
+            document["services"][*role]["networks"] =
+                json!({"default":{"aliases":[target.aliases[index]]}});
+        }
+        document["services"]["mysql"]["ports"] =
+            json!([format!("{}:{}:3306", target.hosts[0], target.ports[0])]);
+        document["services"]["clickhouse"]["ports"] = json!([
+            format!("{}:{}:8123", target.hosts[1], target.ports[1]),
+            format!("{}:{}:9000", target.hosts[2], target.ports[2])
+        ]);
+        service_file(
+            &self.store.directory(instance)?,
+            "compose.json",
+            &serde_json::to_string_pretty(&document)?,
+        )?;
+        self.compose(
+            instance,
+            &[
+                "up",
+                "-d",
+                "--no-build",
+                "--pull",
+                "never",
+                "mysql",
+                "clickhouse",
+            ],
+        )?;
+        self.wait_ready(instance)?;
+        Ok(())
+    }
+    pub(super) fn worktree_unused(&self, directory: &std::path::Path) -> Result<()> {
+        let raw = self.docker()?.capture(
+            &strings(&["ps", "-aq"]),
+            &Default::default(),
+            &self.cancel,
+            SHORT,
+        )?;
+        let root = directory.canonicalize()?;
+        for id in raw.lines().filter(|s| !s.is_empty()) {
+            let container = self.inspect("container", id)?;
+            for mount in container["Mounts"].as_array().into_iter().flatten() {
+                if mount["Type"] != "bind" {
+                    continue;
+                }
+                if let Some(source) = mount["Source"].as_str() {
+                    let path = std::path::Path::new(source)
+                        .canonicalize()
+                        .unwrap_or_else(|_| source.into());
+                    ensure!(
+                        !path.starts_with(&root) && !root.starts_with(&path),
+                        "Worktree is mounted by container {id}, including stopped containers. Keep it or detach it manually."
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn database_container(
+    value: &Value,
+    owner: &str,
+    instance: &str,
+    role: &str,
+    volume: &str,
+) -> bool {
+    let image = value["Image"].as_str().unwrap_or("");
+    value["Labels"][OWNER_LABEL] == owner
+        && value["Labels"][INSTANCE_LABEL] == instance
+        && value["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] != "application"
+        && image.starts_with(if role == "mysql" {
+            "percona/percona-server:"
+        } else {
+            "clickhouse/clickhouse-server:"
+        })
+        && value["Mounts"].as_array().is_some_and(|mounts| {
+            mounts.iter().any(|m| {
+                m["Type"] == "volume"
+                    && m["Name"] == volume
+                    && m["Destination"]
+                        == if role == "mysql" {
+                            "/var/lib/mysql"
+                        } else {
+                            "/var/lib/clickhouse"
+                        }
+            })
+        })
+}
+fn restore_helper(value: &Value, owner: &str, instance: &str, volume: &str) -> bool {
+    value["Labels"][OWNER_LABEL] == owner
+        && value["Labels"][INSTANCE_LABEL] == instance
+        && value["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] == "restore_helper"
+        && value["Image"]
+            .as_str()
+            .is_some_and(|i| i.starts_with("percona/percona-xtrabackup:"))
+        && value["Mounts"].as_array().is_some_and(|m| {
+            m.iter().any(|m| {
+                m["Type"] == "volume" && m["Name"] == volume && m["Destination"] == "/var/lib/mysql"
+            })
+        })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn owner_label_alone_never_authorizes_application_deletion() {
+        let mut v = json!({"Labels":{OWNER_LABEL:"o",INSTANCE_LABEL:"g"},"Image":"percona/percona-server:8.4","Mounts":[{"Type":"volume","Name":"v","Destination":"/var/lib/mysql"}]});
+        assert!(database_container(&v, "o", "g", "mysql", "v"));
+        v["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] = json!("application");
+        assert!(!database_container(&v, "o", "g", "mysql", "v"));
+        v["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] = json!("managed_database");
+        v["Mounts"][0]["Name"] = json!("other");
+        assert!(!database_container(&v, "o", "g", "mysql", "v"));
+    }
+}

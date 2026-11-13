@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 #[derive(Clone)]
 pub struct Catalog {
     pub database: PathBuf,
@@ -184,6 +184,17 @@ impl Catalog {
             tx.pragma_update(None, "user_version", 4)?;
             tx.commit()?;
         }
+        if version < 5 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS legacy_launch_archive(kind TEXT NOT NULL,identity TEXT NOT NULL,json TEXT NOT NULL,PRIMARY KEY(kind,identity));
+                INSERT OR IGNORE INTO legacy_launch_archive SELECT 'sandbox',id,json FROM sandboxes;
+                INSERT OR IGNORE INTO legacy_launch_archive SELECT 'profile',project_id,json FROM project_launch_profiles;
+                INSERT OR IGNORE INTO legacy_launch_archive SELECT 'plan',sandbox_id || ':' || generation,json FROM generation_plans;
+                CREATE TABLE IF NOT EXISTS manual_settings(key TEXT PRIMARY KEY,json TEXT NOT NULL);
+                UPDATE sandboxes SET json=json_set(json,'$.compose',NULL);")?;
+            tx.pragma_update(None, "user_version", 5)?;
+            tx.commit()?;
+        }
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
@@ -198,6 +209,24 @@ impl Catalog {
             owner,
             connection: Arc::new(Mutex::new(db)),
         })
+    }
+    pub fn setting<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
+        let value: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT json FROM manual_settings WHERE key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    }
+    pub fn save_setting(&self, key: &str, value: &impl Serialize) -> Result<()> {
+        self.db()?.execute("INSERT INTO manual_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json", params![key,serde_json::to_string(value)?])?;
+        Ok(())
     }
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection
@@ -730,6 +759,60 @@ mod tests {
         db.pragma_update(None, "user_version", VERSION + 1)?;
         drop(db);
         assert!(Catalog::open(path).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod manual_migration_tests {
+    use super::*;
+    #[test]
+    fn v4_archives_launch_json_preserves_secrets_generations_and_is_repeatable() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("manual-migration-{}", crate::docker::nonce()?));
+        let path = root.join("application.sqlite3");
+        let catalog = Catalog::open(path.clone())?;
+        let project = catalog.projects()?.remove(0);
+        let mut sandbox = catalog.create_sandbox(project.id.clone(), "Existing".into())?;
+        sandbox.compose = Some(ComposeLaunchSpec {
+            files: vec!["private-compose.yml".into()],
+            ..Default::default()
+        });
+        catalog.save_sandbox(&sandbox)?;
+        let generation = serde_json::json!({"active":{"id":"fixture","ports":[13306,18123,19000]},"pending":{"id":"unfinished"},"retired":[{"id":"previous"}]});
+        catalog.save_sandbox_state(&sandbox.id, &generation)?;
+        let identity = catalog.owner.clone();
+        let raw = serde_json::to_string(&sandbox)?;
+        {
+            let db = catalog.db()?;
+            db.execute_batch("DROP TABLE legacy_launch_archive; DROP TABLE manual_settings; PRAGMA user_version=4;")?;
+        }
+        drop(catalog);
+        let upgraded = Catalog::open(path.clone())?;
+        assert_eq!(upgraded.owner, identity);
+        let current = upgraded.sandbox(&sandbox.id)?;
+        assert!(current.compose.is_none());
+        assert_eq!(current.password, sandbox.password);
+        assert_eq!(current.root, sandbox.root);
+        assert_eq!(
+            upgraded.sandbox_state::<serde_json::Value>(&sandbox.id)?,
+            generation
+        );
+        let archived: String = upgraded.db()?.query_row(
+            "SELECT json FROM legacy_launch_archive WHERE kind='sandbox' AND identity=?1",
+            [sandbox.id.as_str()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(archived, raw);
+        drop(upgraded);
+        let reopened = Catalog::open(path)?;
+        assert_eq!(
+            reopened.sandbox_state::<serde_json::Value>(&sandbox.id)?,
+            generation
+        );
+        assert!(root.join("migrations").read_dir()?.next().is_some());
+        drop(reopened);
         fs::remove_dir_all(root)?;
         Ok(())
     }

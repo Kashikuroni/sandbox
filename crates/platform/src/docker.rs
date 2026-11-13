@@ -64,6 +64,7 @@ impl<R: Read> Read for CommandPipe<R> {
 #[derive(Clone)]
 pub struct Docker {
     pub binary: PathBuf,
+    pub endpoint: Option<String>,
 }
 impl Docker {
     pub fn discover() -> Self {
@@ -76,7 +77,10 @@ impl Docker {
         .map(PathBuf::from)
         .find(|p| p.is_file())
         .unwrap_or_else(|| "docker".into());
-        Self { binary }
+        Self {
+            binary,
+            endpoint: None,
+        }
     }
     pub fn command(&self, args: &[String]) -> Command {
         let mut command = Command::new(&self.binary);
@@ -84,6 +88,12 @@ impl Docker {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+        }
+        if let Some(endpoint) = &self.endpoint {
+            command
+                .args(["--host", endpoint])
+                .env_remove("DOCKER_CONTEXT")
+                .env_remove("DOCKER_HOST");
         }
         command
             .args(args)
@@ -125,6 +135,10 @@ impl Docker {
     }
     /// Runs a foreground project preparation command in its working directory.
     /// Its entire process group is reaped on completion or cancellation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "CLI IO, cancellation and execution context remain explicit"
+    )]
     pub fn run_with_env_in(
         &self,
         args: &[String],
@@ -295,6 +309,67 @@ impl Docker {
             Ok(String::from_utf8(stdout)?)
         })
     }
+    /// Cancellable external log/event stream with a bounded record length.
+    pub fn stream_bounded(
+        &self,
+        args: &[String],
+        cancel: &AtomicBool,
+        log: impl Fn(String) + Send + Sync,
+    ) -> Result<()> {
+        let mut child = self.command(args).spawn()?;
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let out = command_pipe(child.stdout.take().unwrap(), &finished)?;
+        let err = command_pipe(child.stderr.take().unwrap(), &finished)?;
+        thread::scope(|scope| -> Result<()> {
+            let log = &log;
+            let read = move |pipe: Box<dyn Read + Send>| {
+                let mut reader = BufReader::new(pipe);
+                loop {
+                    let mut bytes = Vec::new();
+                    match reader.by_ref().take(65536).read_until(b'\n', &mut bytes) {
+                        Ok(0) | Err(_) => break,
+                        _ => {}
+                    }
+                    if bytes.last() != Some(&b'\n') && bytes.len() == 65536 {
+                        // Drain the remainder without allocating it.
+                        loop {
+                            let mut discard = Vec::new();
+                            let n = reader
+                                .by_ref()
+                                .take(4096)
+                                .read_until(b'\n', &mut discard)
+                                .unwrap_or(0);
+                            if n == 0 || discard.last() == Some(&b'\n') {
+                                break;
+                            }
+                        }
+                        bytes.extend_from_slice(b" [record exceeded 64 KiB]");
+                    }
+                    log(String::from_utf8_lossy(&bytes).trim_end().to_owned());
+                }
+            };
+            let stdout = scope.spawn(move || read(Box::new(out)));
+            let stderr = scope.spawn(move || read(Box::new(err)));
+            let status = loop {
+                if cancel.load(Ordering::Acquire) {
+                    kill_group(&mut child);
+                    break child.wait()?;
+                }
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                thread::sleep(Duration::from_millis(50));
+            };
+            finished.store(true, Ordering::Release);
+            let _ = stdout.join();
+            let _ = stderr.join();
+            ensure!(
+                status.success() || cancel.load(Ordering::Acquire),
+                "Docker stream is unavailable; check the logging driver and container"
+            );
+            Ok(())
+        })
+    }
     pub fn check(&self) -> Result<()> {
         self.output(
             &strings(&["version", "--format", "{{.Server.Version}}"]),
@@ -349,6 +424,7 @@ mod tests {
     fn cancellation_reaps_descendants_holding_output_pipes() {
         let cli = Docker {
             binary: "/bin/sh".into(),
+            endpoint: None,
         };
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = flag.clone();
@@ -373,6 +449,7 @@ mod tests {
     fn cancellation_reaps_the_cli_child() {
         let docker = Docker {
             binary: "/bin/sleep".into(),
+            endpoint: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let trigger = cancel.clone();
@@ -410,6 +487,7 @@ mod stream_tests {
     fn input_errors_are_not_hidden_by_a_successful_consumer() {
         let docker = Docker {
             binary: "/bin/cat".into(),
+            endpoint: None,
         };
         let result = docker.run(
             &[],

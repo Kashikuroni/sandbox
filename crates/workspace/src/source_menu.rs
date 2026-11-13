@@ -169,6 +169,10 @@ impl SourceMenu {
         self.worktrees.update(cx, |p, cx| p.set_theme(theme, cx));
         cx.notify();
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Existing titlebar menu state API"
+    )]
     pub fn set(
         &mut self,
         label: String,
@@ -423,7 +427,7 @@ impl Render for SourceMenu {
                         this.finish(cx);
                         cx.emit(SourceEvent::Configure);
                     }))
-                    .child("Configure launch…"),
+                    .child("Connection & monitoring…"),
             );
         }
         if !self.legacy.is_empty() {

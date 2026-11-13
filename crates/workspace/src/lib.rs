@@ -8,6 +8,7 @@ pub use sandbox_telemetry::process_log;
 use sandbox_ui::selectable_text::SelectableText;
 pub use sandbox_ui::{icons, text_input, theme};
 use std::sync::Arc;
+mod connection_view;
 mod context_bar;
 mod logs_view;
 mod projects_view;
@@ -94,6 +95,11 @@ struct Workspace {
     backups: gpui::Entity<backups_view::BackupsView>,
     sandbox: gpui::Entity<sandboxes_view::SandboxesView>,
     logs: gpui::Entity<logs_view::LogsView>,
+    exit_confirmation: bool,
+    exit_wait: bool,
+    exit_focus: [FocusHandle; 3],
+    exit_focus_index: usize,
+    focus_exit: bool,
     logs_open: bool,
     logs_width: f32,
     resizing_logs: Option<(gpui::Pixels, f32)>,
@@ -174,9 +180,10 @@ impl Workspace {
         });
         cx.subscribe(
             &sandbox,
-            |this, _, _: &sandboxes_view::ConfigureLaunch, cx| {
+            |this, _, _: &sandboxes_view::ConfigureConnections, cx| {
                 this.active_section = Section::Projects;
-                this.projects.update(cx, |view, cx| view.show_launch(cx));
+                this.projects
+                    .update(cx, |view, cx| view.show_connections(cx));
                 cx.notify();
             },
         )
@@ -210,11 +217,11 @@ impl Workspace {
         let backup_views = BTreeMap::from([(project_id.clone(), backups.clone())]);
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |workspace, _cx| {
+            weak.update(cx, |workspace, cx| {
                 if workspace.application.exit_ready() {
                     true
                 } else {
-                    workspace.application.begin_shutdown();
+                    workspace.request_exit(cx);
                     false
                 }
             })
@@ -248,12 +255,18 @@ impl Workspace {
                                         workspace.active_section = Section::Projects;
                                         workspace
                                             .projects
-                                            .update(cx, |view, cx| view.show_launch(cx));
+                                            .update(cx, |view, cx| view.show_connections(cx));
                                     }
                                     Ok("sandbox") => workspace.active_section = Section::Sandboxes,
                                     _ => {}
                                 }
                             }
+                        }
+                        if workspace.exit_wait
+                            && !workspace.application.database_operation_running()
+                        {
+                            workspace.exit_wait = false;
+                            workspace.application.begin_shutdown();
                         }
                         if workspace.application.exit_ready() {
                             cx.quit();
@@ -292,6 +305,11 @@ impl Workspace {
             backups,
             sandbox,
             logs,
+            exit_confirmation: false,
+            exit_wait: false,
+            exit_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            exit_focus_index: 0,
+            focus_exit: false,
             logs_open: false,
             logs_width: 420.,
             resizing_logs: None,
@@ -308,7 +326,7 @@ impl Workspace {
                     workspace.active_section = Section::Projects;
                     workspace
                         .projects
-                        .update(cx, |view, cx| view.show_launch(cx));
+                        .update(cx, |view, cx| view.show_connections(cx));
                 }
                 Ok("sandbox") => workspace.active_section = Section::Sandboxes,
                 _ => {}
@@ -394,6 +412,29 @@ impl Workspace {
             self.open_current_for_run(cx);
         }
         cx.notify();
+    }
+    fn request_exit(&mut self, cx: &mut Context<Self>) {
+        if self.application.database_operation_running() {
+            self.exit_wait = false;
+            self.exit_confirmation = true;
+            self.focus_exit = true;
+            self.exit_focus_index = 0;
+            cx.notify();
+        } else {
+            self.application.begin_shutdown();
+        }
+    }
+    fn exit_modal(&self, p: Palette, cx: &Context<Self>) -> Div {
+        div().absolute().inset_0().bg(gpui::black().opacity(0.3)).occlude().flex().items_center().justify_center()
+            .on_key_down(cx.listener(|v,e:&gpui::KeyDownEvent,window,cx|{match e.keystroke.key.as_str(){"escape"=>{v.exit_confirmation=false;v.focus_handle.focus(window);cx.notify();},"tab"=>{v.exit_focus_index=(v.exit_focus_index+if e.keystroke.modifiers.shift{2}else{1})%3;v.exit_focus[v.exit_focus_index].focus(window);},_=>return}cx.stop_propagation();}))
+            .child(div().max_w(px(500.)).max_w_full().p_4().flex().flex_col().gap_3().rounded_md().shadow_lg().bg(rgb(p.editor_background)).text_color(rgb(p.text))
+                .child("A database operation is still running")
+                .child(div().text_sm().child("Wait for completion or cancel the operation before closing. Active databases and your project will keep running."))
+                .child(div().flex().flex_wrap().gap_2().children(["Keep open","Wait and close","Cancel operation and close"].into_iter().enumerate().map(|(index,label)|{
+                    div().id(("exit-choice",index)).track_focus(&self.exit_focus[index]).tab_index(0).px_2().h(px(28.)).flex().items_center().rounded_sm().border_1().border_color(rgb(p.border)).cursor_pointer().hover(|d|d.bg(rgb(p.element_hover))).focus(|d|d.border_color(rgb(p.border_focused)))
+                    .on_click(cx.listener(move|v,_,_,cx|{v.exit_confirmation=false;if index==1{v.exit_wait=true;}else if index==2{v.application.begin_shutdown();}cx.notify();}))
+                    .on_key_down(cx.listener(move|v,e:&gpui::KeyDownEvent,_,cx|{if matches!(e.keystroke.key.as_str(),"enter"|"space"){v.exit_confirmation=false;if index==1{v.exit_wait=true;}else if index==2{v.application.begin_shutdown();}cx.notify();cx.stop_propagation();}})).child(label)
+                }))))
     }
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
@@ -514,6 +555,10 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_exit {
+            self.focus_exit = false;
+            self.exit_focus[0].focus(window);
+        }
         let launch_busy = self
             .sandbox_id
             .as_ref()
@@ -529,6 +574,7 @@ impl Render for Workspace {
             .max(260.);
         let width = self.logs_width.clamp(260., max_logs);
         div()
+            .relative()
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                     if let Some((start, width)) = this.resizing_logs {
@@ -559,12 +605,26 @@ impl Render for Workspace {
                 this.toggle_sidebar(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLogs, _, cx| this.toggle_logs(cx)))
-            .on_action(cx.listener(|this, _: &QuitSandbox, _, _| {
-                this.application.begin_shutdown();
+            .on_action(cx.listener(|this, _: &QuitSandbox, _, cx| {
+                this.request_exit(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
-            .on_action(cx.listener(|_, _: &FocusNext, window, _| window.focus_next()))
-            .on_action(cx.listener(|_, _: &FocusPrevious, window, _| window.focus_prev()))
+            .on_action(cx.listener(|v, _: &FocusNext, window, _| {
+                if v.exit_confirmation {
+                    v.exit_focus_index = (v.exit_focus_index + 1) % 3;
+                    v.exit_focus[v.exit_focus_index].focus(window);
+                } else {
+                    window.focus_next();
+                }
+            }))
+            .on_action(cx.listener(|v, _: &FocusPrevious, window, _| {
+                if v.exit_confirmation {
+                    v.exit_focus_index = (v.exit_focus_index + 2) % 3;
+                    v.exit_focus[v.exit_focus_index].focus(window);
+                } else {
+                    window.focus_prev();
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -638,7 +698,7 @@ impl Render for Workspace {
                                     }
                                 },
                             ))
-                            .child("Start sandbox"),
+                            .child("Prepare DBs"),
                     )
                     .child(
                         div()
@@ -811,6 +871,9 @@ impl Render for Workspace {
                             .child(Icon::Debug.render(palette.icon).size(px(14.))),
                     ),
             )
+            .when(self.exit_confirmation, |d| {
+                d.child(self.exit_modal(palette, cx))
+            })
     }
 }
 
@@ -890,7 +953,6 @@ pub fn run() {
                             title: Some("Sandbox Prepare".into()),
                             appears_transparent: true,
                             traffic_light_position: Some(gpui::point(px(9.), px(9.))),
-                            ..Default::default()
                         }),
                         ..Default::default()
                     },
@@ -901,8 +963,8 @@ pub fn run() {
                 let _ = workspace_window.update(cx, |workspace, _, cx| workspace.open_settings(cx));
             });
             cx.on_action(move |_: &QuitSandbox, cx| {
-                let _ = workspace_window.update(cx, |workspace, _, _cx| {
-                    workspace.application.begin_shutdown();
+                let _ = workspace_window.update(cx, |workspace, _, cx| {
+                    workspace.request_exit(cx);
                 });
             });
 

@@ -170,6 +170,7 @@ pub fn run(
     }
     log("Running project preparation…".into());
     let runner = Docker {
+        endpoint: None,
         binary: if cfg!(windows) {
             "cmd.exe".into()
         } else {

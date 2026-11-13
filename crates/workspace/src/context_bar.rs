@@ -226,7 +226,8 @@ impl Workspace {
                 SourceEvent::Configure => {
                     if this.sandbox_id.is_some() {
                         this.active_section = Section::Projects;
-                        this.projects.update(cx, |view, cx| view.show_launch(cx));
+                        this.projects
+                            .update(cx, |view, cx| view.show_connections(cx));
                     } else {
                         this.context_error = Some("Choose a working copy first.".into());
                         cx.notify();
@@ -341,7 +342,7 @@ impl Workspace {
                     "Databases not created".into()
                 }
             })
-            .unwrap_or_else(|| "Choose a working copy, then configure launch".into());
+            .unwrap_or_else(|| "Choose a working copy, then prepare databases".into());
         let message = self
             .context_bar
             .source_errors
@@ -590,7 +591,8 @@ impl Workspace {
                                     self.active_section = Section::Sandboxes;
                                 } else {
                                     self.active_section = Section::Projects;
-                                    self.projects.update(cx, |view, cx| view.show_launch(cx));
+                                    self.projects
+                                        .update(cx, |view, cx| view.show_connections(cx));
                                 }
                             }
                         }
@@ -643,7 +645,7 @@ impl Workspace {
                 if self.sandbox_id.as_ref() == Some(&id) {
                     self.context_error = Some(logging::redact(&format!("{error:#}")));
                 }
-                tracing::error!(target:"app::sandbox",sandbox=%id,%error,"Queued sandbox launch failed");
+                tracing::error!(target:"app::sandbox",sandbox=%id,%error,"Queued database preparation failed");
             }
         }
     }

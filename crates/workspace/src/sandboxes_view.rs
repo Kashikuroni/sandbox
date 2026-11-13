@@ -19,12 +19,14 @@ enum Confirmation {
     Recreate,
     Delete,
 }
-pub struct ConfigureLaunch;
+pub struct ConfigureConnections;
 pub struct ViewProcesses;
 impl gpui::EventEmitter<ViewProcesses> for SandboxesView {}
-impl gpui::EventEmitter<ConfigureLaunch> for SandboxesView {}
+impl gpui::EventEmitter<ConfigureConnections> for SandboxesView {}
 pub struct SandboxesView {
     application: Arc<sandbox_runtime::Runtime>,
+    monitoring: gpui::Entity<crate::connection_view::ConnectionView>,
+    external: bool,
     manager: Option<Arc<Manager>>,
     error: Option<String>,
     theme: ThemeMode,
@@ -96,7 +98,16 @@ impl SandboxesView {
             }
         })
         .detach();
+        let id = manager
+            .as_ref()
+            .and_then(|m| m.store.scope.as_ref())
+            .map(|(_, id, _)| id.clone());
+        let monitoring = cx.new(|cx| {
+            crate::connection_view::ConnectionView::new(application.clone(), id, theme, cx)
+        });
         Self {
+            monitoring,
+            external: false,
             application,
             manager,
             error,
@@ -119,6 +130,11 @@ impl SandboxesView {
         }
     }
     pub fn set_manager(&mut self, manager: Option<Arc<Manager>>, cx: &mut Context<Self>) {
+        let id = manager
+            .as_ref()
+            .and_then(|m| m.store.scope.as_ref())
+            .map(|(_, id, _)| id.clone());
+        self.monitoring.update(cx, |v, cx| v.context(id, cx));
         self.manager = manager;
         self.error = None;
         self.revision = u64::MAX;
@@ -141,6 +157,7 @@ impl SandboxesView {
         }
     }
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
+        self.monitoring.update(cx, |v, cx| v.set_theme(theme, cx));
         self.theme = theme;
         self.process_picker
             .update(cx, |picker, cx| picker.set_theme(theme, cx));
@@ -300,7 +317,11 @@ impl SandboxesView {
                         .child(div().flex_1())
                         .child(button(
                             "sandbox-run",
-                            "Start sandbox",
+                            if active.is_some() {
+                                "Start databases"
+                            } else {
+                                "Prepare databases"
+                            },
                             palette,
                             !busy && self.manager.is_some(),
                             cx,
@@ -308,7 +329,7 @@ impl SandboxesView {
                         ))
                         .child(button(
                             "sandbox-create",
-                            "Update databases…",
+                            "Restore from backup…",
                             palette,
                             !busy && active.is_some(),
                             cx,
@@ -316,15 +337,15 @@ impl SandboxesView {
                         ))
                         .child(button(
                             "configure-launch",
-                            "Configure…",
+                            "Connection & monitoring",
                             palette,
                             !busy,
                             cx,
-                            |_, _, cx| cx.emit(ConfigureLaunch),
+                            |_, _, cx| cx.emit(ConfigureConnections),
                         ))
                         .child(button(
                             "sandbox-stop",
-                            "Stop",
+                            "Stop databases",
                             palette,
                             !busy && state.running.contains(&true),
                             cx,
@@ -412,32 +433,6 @@ impl SandboxesView {
                     ),
             );
         }
-        if state.application_running {
-            page = page.child(div().text_sm().child(if state.application_ready {
-                "Application ready"
-            } else {
-                "Application running — readiness is not confirmed"
-            }));
-            for endpoint in &state.endpoints {
-                page = page.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(palette.text_muted))
-                        .child(endpoint.clone()),
-                );
-            }
-            page = page.child(button(
-                "application-logs",
-                "View process logs",
-                palette,
-                true,
-                cx,
-                |view, _, cx| {
-                    let _ = view;
-                    cx.emit(ViewProcesses);
-                },
-            ));
-        }
         if let Some(instance) = active {
             for (index, title, version, endpoint) in [
                 (
@@ -467,7 +462,9 @@ impl SandboxesView {
                         .border_color(rgb(palette.border))
                         .child(div().flex().items_center().gap_3().child(title).child(
                             div().text_sm().text_color(rgb(palette.text_muted)).child(
-                                if state.running[index] {
+                                if state.database_error.is_some() {
+                                    "Unknown / stale"
+                                } else if state.running[index] {
                                     "Running"
                                 } else {
                                     "Stopped"
@@ -531,12 +528,56 @@ impl SandboxesView {
                 },
             )));
         } else {
-            page=page.child(div().py_4().text_sm().child("Start sandbox prepares current backups, restores missing databases and launches the project. Existing database changes are kept."));
+            page=page.child(div().py_4().text_sm().child("Prepare databases downloads current backups and restores missing databases. Launch your project manually, then attach monitoring. Existing database changes are kept."));
         }
-        page.child(div().text_sm().text_color(rgb(palette.text_muted)).child("Databases stop when Sandbox Prepare closes. Stopping preserves data; Delete removes database volumes and private application data."))
+        page.child(div().text_sm().text_color(rgb(palette.text_muted)).child("Databases keep running when Sandbox Prepare closes. Stop preserves data; Delete removes only managed database data. Your project is never stopped or deleted."))
     }
     fn processes_page(&self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let tabs = div()
+            .flex()
+            .gap_2()
+            .p_2()
+            .child(button(
+                "internal-processes",
+                "Sandbox operations",
+                palette,
+                true,
+                cx,
+                |v, _, cx| {
+                    v.external = false;
+                    cx.notify();
+                },
+            ))
+            .child(button(
+                "external-processes",
+                "Observed containers",
+                palette,
+                true,
+                cx,
+                |v, _, cx| {
+                    v.external = true;
+                    cx.notify();
+                },
+            ));
+        if self.external {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(tabs)
+                .child(
+                    div()
+                        .id("monitor-process-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_4()
+                        .child(self.monitoring.clone()),
+                );
+        }
         div()
+            .child(tabs)
             .flex()
             .flex_col()
             .flex_1()
@@ -604,10 +645,10 @@ impl SandboxesView {
             }))
             .child(div().w(px(440.)).max_w_full().p_5().gap_4().flex().flex_col().rounded_md().border_1().border_color(rgb(palette.border)).bg(rgb(palette.editor_background)).shadow_lg()
                 .child(div().text_lg().child(if recreate{"Recreate databases?"}else{"Delete sandbox data?"}))
-                .child(div().text_sm().child(if recreate{"Both databases will be restored into new volumes. After validation succeeds, the previous databases and their local changes will be deleted."}else{"Database volumes and private application data will be permanently deleted. Downloaded backups and Git sources are preserved."}))
+                .child(div().text_sm().child(if recreate{"Both databases will be restored into new volumes. Connections may be interrupted during switching. After validation succeeds, previous database changes will be deleted. Your project will not be restarted."}else{"Managed database volumes will be permanently deleted. Your project, its volumes, downloaded backups and Git sources are preserved."}))
                 .child(div().flex().justify_end().gap_2()
                     .child(button("cancel-sandbox-confirmation","Cancel",palette,true,cx,|view,_,cx|{view.confirmation=None;cx.notify();}).track_focus(&self.modal_focus[0]))
-                    .child(button("confirm-sandbox-action",if recreate{"Update databases"}else{"Delete"},palette,true,cx,move|view,_,cx|{view.confirmation=None;if recreate{view.run_sandbox(true,cx);}else{view.act(Action::Delete,cx);}}).track_focus(&self.modal_focus[1]).text_color(rgb(palette.error)))))
+                    .child(button("confirm-sandbox-action",if recreate{"Restore databases"}else{"Delete"},palette,true,cx,move|view,_,cx|{view.confirmation=None;if recreate{view.run_sandbox(true,cx);}else{view.act(Action::Delete,cx);}}).track_focus(&self.modal_focus[1]).text_color(rgb(palette.error)))))
     }
 }
 impl Render for SandboxesView {

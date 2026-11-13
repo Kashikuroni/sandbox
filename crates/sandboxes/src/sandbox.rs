@@ -27,8 +27,7 @@ use std::{
 pub const MYSQL_IMAGE: &str = "percona/percona-server:8.4.11-11@sha256:95d276d7f2b2718b725ad834a4d8a6f9e855b9566e51be8a9ff98d54b675f644";
 pub const CH_IMAGE: &str = "clickhouse/clickhouse-server:26.8.19.9@sha256:3ddc359dd4c29921f1b926559344c14c7d98f024e1db9d9d02926e182426fba2";
 pub const XB_IMAGE: &str = "percona/percona-xtrabackup:8.4@sha256:3b8032f97ba8e5c184803d0b644a893e80a613a9ca7806eb386aa5fb313778ff";
-mod launch_state;
-mod readiness;
+mod managed;
 const OWNER_LABEL: &str = "ru.mentormarketplace.sandbox-prepare.owner";
 const SESSION_LABEL: &str = "ru.mentormarketplace.sandbox-prepare.session";
 const INSTANCE_LABEL: &str = "ru.mentormarketplace.sandbox-prepare.instance";
@@ -39,15 +38,16 @@ const LONG: Duration = Duration::from_secs(4 * 60 * 60);
 pub struct State {
     pub active: Option<Instance>,
     pub busy: bool,
+    pub lifecycle: bool,
     pub stage: String,
     pub error: Option<String>,
     pub running: [bool; 2],
     pub docker_ready: bool,
     pub shutting_down: bool,
     pub progress: Option<f32>,
-    pub application_running: bool,
-    pub application_ready: bool,
-    pub endpoints: Vec<String>,
+    pub database_names: [Vec<String>; 2],
+    pub database_checked: String,
+    pub database_error: Option<String>,
 }
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -215,34 +215,34 @@ impl Manager {
         self.state.lock().unwrap().clone()
     }
     pub fn connection_environment(&self, instance: &Instance) -> Result<String> {
-        let plan = self.plan(instance)?;
-        let host = |role: &str| {
-            plan.as_ref()
-                .and_then(|p| p.managed_services.get(role))
-                .cloned()
-                .unwrap_or_else(|| role.to_owned())
-        };
-        let network = plan
-            .as_ref()
-            .and_then(|p| {
-                p.document["networks"]["default"]["name"]
-                    .as_str()
-                    .and_then(|key| key.strip_prefix("${").and_then(|s| s.strip_suffix('}')))
-                    .and_then(|key| p.environment.get(key))
-            })
-            .cloned()
-            .unwrap_or_else(|| format!("{}_default", instance.project));
-        Ok(format!(
-            "MYSQL_HOST=127.0.0.1\nMYSQL_PORT={}\nMYSQL_USER=sandbox\nMYSQL_PASSWORD={}\nCLICKHOUSE_HOST=127.0.0.1\nCLICKHOUSE_HTTP_PORT={}\nCLICKHOUSE_NATIVE_PORT={}\nCLICKHOUSE_USER=sandbox\nCLICKHOUSE_PASSWORD={}\nDOCKER_NETWORK={}\nDOCKER_MYSQL_HOST={}\nDOCKER_CLICKHOUSE_HOST={}\n",
-            instance.ports[0],
+        let saved = self.store.load()?;
+        let endpoint = saved
+            .endpoint
+            .context("Database endpoints have not been verified; refresh Docker first")?;
+        let names = self.snapshot().database_names;
+        let mut text = format!(
+            "# Example variable names; map these to your project's config.\n# MySQL databases: {}\n# ClickHouse databases: {}\nDB_HOST={}\nDB_PORT={}\nDB_USER=sandbox\nDB_PASSWORD={}\nCLICKHOUSE_HOST={}\nCLICKHOUSE_PORT={}\nCLICKHOUSE_NATIVE_PORT={}\nCLICKHOUSE_LOGIN=sandbox\nCLICKHOUSE_PASSWORD={}\nDOCKER_NETWORK={}\nDOCKER_MYSQL_HOST={}\nDOCKER_CLICKHOUSE_HOST={}\n",
+            names[0].join(", "),
+            names[1].join(", "),
+            endpoint.hosts[0],
+            endpoint.ports[0],
             self.store.password,
-            instance.ports[1],
-            instance.ports[2],
+            endpoint.hosts[1],
+            endpoint.ports[1],
+            endpoint.ports[2],
             self.store.password,
-            network,
-            host("mysql"),
-            host("clickhouse")
-        ))
+            endpoint.network,
+            endpoint.aliases[0],
+            endpoint.aliases[1]
+        );
+        if names[0].len() == 1 {
+            text.push_str(&format!("DB_NAME={}\n", names[0][0]));
+        }
+        if names[1].len() == 1 {
+            text.push_str(&format!("CLICKHOUSE_DATABASE={}\n", names[1][0]));
+        }
+        let _ = instance;
+        Ok(text)
     }
     fn change(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state.lock().unwrap());
@@ -266,7 +266,7 @@ impl Manager {
         let Some(active) = self.store.load()?.active else {
             return Ok(false);
         };
-        let names = self.docker.capture(
+        let names = self.docker()?.capture(
             &strings(&["volume", "ls", "--format", "{{.Name}}"]),
             &Default::default(),
             &self.cancel,
@@ -278,7 +278,7 @@ impl Manager {
             if !names.lines().any(|value| value == name) {
                 continue;
             }
-            let output = self.docker.output(
+            let output = self.docker()?.output(
                 &strings(&["volume", "inspect", "--format", "{{json .Labels}}", &name]),
                 SHORT,
             )?;
@@ -327,6 +327,7 @@ impl Manager {
                 "Wait for the current sandbox operation"
             );
             state.busy = true;
+            state.lifecycle = !matches!(action, Action::Refresh);
             state.error = None;
             state.stage = "Preparing sandbox…".into();
             state.progress = None;
@@ -358,6 +359,14 @@ impl Manager {
                     "Sandbox worker failed unexpectedly. Refresh to reconcile its resources."
                 ))
             });
+            if matches!(action, Action::Refresh)
+                && let Err(error) = &result
+            {
+                manager.change(|s| {
+                    s.database_error = Some(crate::logging::redact(&format!("{error:#}")));
+                    s.docker_ready = false;
+                });
+            }
             if let Err(error) = &result {
                 manager.logs.append("Lifecycle", format!("{error:#}"));
                 tracing::error!(target:"app::sandbox",%error,"Sandbox operation failed");
@@ -376,9 +385,6 @@ impl Manager {
                     s.stage = match action {
                         Action::Stop => "Stopped",
                         Action::Delete | Action::Remove(_) => "Removed",
-                        _ if s.application_running && !s.application_ready => {
-                            "Running — readiness not confirmed"
-                        }
                         _ => "Ready",
                     }
                     .into();
@@ -418,7 +424,7 @@ impl Manager {
         process: &str,
         timeout: Duration,
     ) -> Result<String> {
-        self.docker
+        self.docker()?
             .run(args, input, &self.cancel, timeout, |line| {
                 self.logs.append(process, line)
             })
@@ -429,28 +435,15 @@ impl Manager {
                 anyhow::anyhow!(message)
             })
     }
-    fn plan(&self, instance: &Instance) -> Result<Option<sandbox_projects::compose::Plan>> {
-        if let Some((catalog, id, _)) = &self.store.scope {
-            catalog.generation_plan(id, &instance.id)
-        } else {
-            Ok(None)
-        }
-    }
     fn compose(&self, instance: &Instance, args: &[&str]) -> Result<String> {
-        let plan = self.plan(instance)?;
-        let args: Vec<String> = args
-            .iter()
-            .map(|argument| {
-                plan.as_ref()
-                    .and_then(|p| p.managed_services.get(*argument))
-                    .cloned()
-                    .unwrap_or_else(|| argument.to_string())
-            })
-            .collect();
-        self.compose_command(instance, &args)
+        self.compose_command(
+            instance,
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
     }
     fn compose_command(&self, instance: &Instance, args: &[String]) -> Result<String> {
         self.store.validate(instance)?;
+        self.verify_database_compose(instance)?;
         let mut command = strings(&[
             "compose",
             "--env-file",
@@ -461,84 +454,30 @@ impl Manager {
         ]);
         command.push(self.store.compose(instance)?.display().to_string());
         command.extend_from_slice(args);
-        let environment = self
-            .plan(instance)?
-            .map(|plan| plan.environment)
-            .unwrap_or_default();
-        self.docker
+        let environment = Default::default();
+        self.docker()?
             .run_with_env(&command, None, &self.cancel, LONG, &environment, |line| {
                 self.logs.append("Compose", line)
             })
             .map_err(|error| anyhow::anyhow!("{}", crate::logging::redact(&format!("{error:#}"))))
     }
-    fn stop_application(&self, instance: &Instance) -> Result<()> {
-        if let Some(plan) = self.plan(instance)?
-            && !plan.application_services.is_empty()
-        {
-            let mut args = strings(&["stop", "--timeout", "15"]);
-            args.extend(plan.application_services);
-            self.compose_command(instance, &args)?;
-        }
-        Ok(())
-    }
-    fn start_application(&self, instance: &Instance, build: bool) -> Result<()> {
-        let Some(plan) = self.plan(instance)? else {
-            return Ok(());
-        };
-        if plan.application_services.is_empty() {
-            return Ok(());
-        }
-        self.validate_connection_databases(instance, &plan)?;
-        self.start_project(instance, &plan, build)
-    }
-
     fn owned_containers(&self) -> Result<Vec<String>> {
-        if self.store.scope.is_some() {
-            let saved = self.store.load()?;
-            let mut ids = Vec::new();
-            for instance in saved
-                .active
-                .iter()
-                .chain(saved.pending.iter())
-                .chain(saved.retired.iter())
-            {
-                self.store.validate(instance)?;
-                let output = self.docker.output(
-                    &strings(&[
-                        "ps",
-                        "-aq",
-                        "--filter",
-                        &format!("label={OWNER_LABEL}={}", self.store.owner),
-                        "--filter",
-                        &format!("label={INSTANCE_LABEL}={}", instance.id),
-                    ]),
-                    SHORT,
-                )?;
-                ids.extend(
-                    output
-                        .lines()
-                        .filter(|line| !line.is_empty())
-                        .map(str::to_owned),
-                );
+        self.classify_resources()?;
+        let saved = self.store.load()?;
+        let mut ids = vec![];
+        for instance in saved
+            .active
+            .iter()
+            .chain(saved.pending.iter())
+            .chain(saved.retired.iter())
+        {
+            if let Some(resources) = saved.managed.get(&instance.id) {
+                ids.extend(resources.containers.values().cloned());
             }
-            ids.sort();
-            ids.dedup();
-            return Ok(ids);
         }
-        let output = self.docker.output(
-            &strings(&[
-                "ps",
-                "-aq",
-                "--filter",
-                &format!("label={OWNER_LABEL}={}", self.store.owner),
-            ]),
-            SHORT,
-        )?;
-        Ok(output
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect())
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
     }
     fn stop_all(&self) -> Result<()> {
         self.stop_followers();
@@ -546,69 +485,20 @@ impl Manager {
         if !ids.is_empty() {
             let mut args = strings(&["stop", "--timeout", "15"]);
             args.extend(ids);
-            self.docker.output(&args, Duration::from_secs(45))?;
+            self.docker()?.output(&args, Duration::from_secs(45))?;
         }
-        if self.store.scope.is_some() {
-            for id in self.owned_containers()? {
-                let status = self.docker.output(
-                    &strings(&["inspect", "--format", "{{.State.Running}}", &id]),
-                    SHORT,
-                )?;
-                ensure!(
-                    status.trim() != "true",
-                    "A sandbox container is still running"
-                );
-            }
-            self.change(|s| {
-                s.running = [false; 2];
-                s.application_running = false;
-                s.application_ready = false;
-                s.endpoints.clear();
-            });
-            return Ok(());
-        }
-        let running = self.docker.output(
-            &strings(&[
-                "ps",
-                "-q",
-                "--filter",
-                &format!("label={OWNER_LABEL}={}", self.store.owner),
-            ]),
-            SHORT,
-        )?;
-        ensure!(
-            running.trim().is_empty(),
-            "Some sandbox containers are still running"
-        );
         self.change(|s| {
             s.running = [false; 2];
-            s.application_running = false;
-            s.application_ready = false;
-            s.endpoints.clear();
         });
         Ok(())
     }
     fn refresh(&self) -> Result<()> {
         self.stage("Checking Docker…");
-        self.docker.check()?;
-        // Reconcile after a crash. Only our pending generation is disposable.
-        let mut saved = self.store.load()?;
-        if !self.reconciled.load(Ordering::Acquire) {
-            self.stop_all()?;
-            self.reconciled.store(true, Ordering::Release);
-        }
-        if let Some(pending) = saved.pending.take() {
-            self.remove_instance(&pending)?;
-            self.store.save(&saved)?;
-        }
-        let mut remaining = vec![];
-        for retired in saved.retired.drain(..) {
-            if self.remove_instance(&retired).is_err() {
-                remaining.push(retired);
-            }
-        }
-        saved.retired = remaining;
-        self.store.save(&saved)?;
+        self.docker()?.check()?;
+        // Opening the monitor never stops running databases or cleans legacy resources.
+        self.classify_resources()?;
+        let saved = self.store.load()?;
+        self.reconciled.store(true, Ordering::Release);
         self.change(|s| {
             s.docker_ready = true;
             s.active = saved.active.clone();
@@ -618,7 +508,7 @@ impl Manager {
     }
     fn inspect_active(&self) -> Result<()> {
         if let Some(instance) = self.snapshot().active {
-            let existing = self.docker.output(
+            let existing = self.docker()?.output(
                 &strings(&[
                     "ps",
                     "-a",
@@ -639,7 +529,7 @@ impl Manager {
                 {
                     continue;
                 }
-                let output = self.docker.output(
+                let output = self.docker()?.output(
                     &strings(&[
                         "inspect",
                         "--format",
@@ -656,6 +546,21 @@ impl Manager {
             } else {
                 self.stop_followers();
             }
+        }
+        if let Some(instance) = self.snapshot().active {
+            let result = (|| -> Result<[Vec<String>; 2]> {
+                self.remember_endpoint(&instance)?;
+                Ok([self.sql(&instance,true,"SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','sys','performance_schema','information_schema')")?.lines().map(str::to_string).collect(),
+                self.sql(&instance,false,"SELECT name FROM system.databases WHERE name NOT IN ('system','INFORMATION_SCHEMA','information_schema')")?.lines().map(str::to_string).collect()])
+            })();
+            self.change(|state| match result {
+                Ok(names) => {
+                    state.database_names = names;
+                    state.database_error = None;
+                    state.database_checked = chrono::Utc::now().to_rfc3339();
+                }
+                Err(error) => state.database_error = Some(format!("{error:#}")),
+            });
         }
         Ok(())
     }
@@ -681,9 +586,14 @@ impl Manager {
         let lease = self.store.cache()?.lease()?;
         self.stage("Waiting for a restore slot…");
         let _permit = self.limit.acquire(&self.cancel)?;
-        self.docker.check()?;
+        self.docker()?.check()?;
         self.pull()?;
         let mut saved = self.store.load()?;
+        if let Some(pending) = saved.pending.clone() {
+            self.remove_instance(&pending)?;
+            saved.pending = None;
+            self.store.save(&saved)?;
+        }
         ensure!(
             saved.pending.is_none(),
             "An interrupted restore needs reconciliation. Refresh first."
@@ -786,12 +696,15 @@ impl Manager {
             self.follow(&instance);
             self.wait_ready(&instance)?;
             self.capture_ports(&mut instance)?;
+            if let Some(old) = &saved.active {
+                self.adopt_endpoint(&mut instance, old)?;
+            } else {
+                self.remember_endpoint(&instance)?;
+            }
+            saved.endpoint = self.store.load()?.endpoint;
+            saved.managed = self.store.load()?.managed;
             saved.pending = Some(instance.clone());
             self.store.save(&saved)?;
-            if let Some(old) = &saved.active {
-                self.stop_application(old)?;
-            }
-            self.start_application(&instance, true)?;
             ensure!(
                 !self.cancel.load(Ordering::Acquire),
                 "Restore cancelled before activation"
@@ -799,28 +712,31 @@ impl Manager {
             Ok(())
         })();
         if let Err(error) = restored {
-            // The previous active pair is never touched by extraction or prepare.
+            if let Some(old) = &saved.active {
+                let cancelled = self.cancel.swap(false, Ordering::AcqRel);
+                // Only confirmed DB IDs; never restart a legacy application.
+                if let Ok(ids) = self.store.load().map(|s| {
+                    s.managed
+                        .get(&old.id)
+                        .map(|r| r.containers.values().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                }) {
+                    let _ = self.remove_instance(&instance);
+                    for id in ids {
+                        if let Ok(docker) = self.docker() {
+                            let _ = docker.output(&strings(&["start", &id]), SHORT);
+                        }
+                    }
+                }
+                self.cancel.store(cancelled, Ordering::Release);
+            }
+            // A cancelled CLI is not proof a restore container has stopped. Clean only verified helpers/DBs.
+            let cancelled = self.cancel.swap(false, Ordering::AcqRel);
             if self.remove_instance(&instance).is_ok() {
                 saved.pending = None;
                 self.store.save(&saved)?;
             }
-            if let Some(old) = &saved.active
-                && self
-                    .operations
-                    .as_ref()
-                    .is_none_or(|operations| !operations.is_stopping())
-            {
-                // Restore the old process plan even when cancellation stopped the candidate.
-                let cancelled = self.cancel.swap(false, Ordering::AcqRel);
-                if let Err(rollback) = self.start_application(old, false) {
-                    self.logs.append(
-                        "Lifecycle",
-                        format!("Old project restart failed: {rollback:#}"),
-                    );
-                }
-                self.cancel.store(cancelled, Ordering::Release);
-                self.follow(old);
-            }
+            self.cancel.store(cancelled, Ordering::Release);
             return Err(error);
         }
         // SQLite publishes both database identities together. Retain old resources if
@@ -850,7 +766,7 @@ impl Manager {
             (1, "clickhouse", "8123/tcp"),
             (2, "clickhouse", "9000/tcp"),
         ] {
-            let output = self.docker.output(
+            let output = self.docker()?.output(
                 &strings(&[
                     "inspect",
                     "--format",
@@ -869,6 +785,7 @@ impl Manager {
                 .context("Docker did not publish a database port")?;
             instance.ports[index] = assigned;
         }
+        instance.dynamic_ports = false;
         Ok(())
     }
     fn probe_args(&self, instance: &Instance, flag: &str) -> Vec<String> {
@@ -903,6 +820,8 @@ impl Manager {
             &format!("{INSTANCE_LABEL}={}", instance.id),
             "--label",
             &format!("{SESSION_LABEL}={}", self.session),
+            "--label",
+            "ru.mentormarketplace.sandbox-prepare.role=restore_helper",
             "--network",
             "none",
             "--user",
@@ -987,7 +906,7 @@ impl Manager {
         loop {
             ensure!(!self.cancel.load(Ordering::Acquire), "Operation cancelled");
             for service in ["mysql", "clickhouse"] {
-                let status = self.docker.output(
+                let status = self.docker()?.output(
                     &strings(&[
                         "inspect",
                         "--format",
@@ -1042,19 +961,39 @@ impl Manager {
     fn start(&self) -> Result<()> {
         let mut instance = self.snapshot().active.context("Create a sandbox first")?;
         self.stage("Starting databases…");
-        self.write_config(&instance, None)?;
-        self.compose(
-            &instance,
-            &[
-                "up",
-                "-d",
-                "--no-build",
-                "--pull",
-                "never",
-                "mysql",
-                "clickhouse",
-            ],
-        )?;
+        self.classify_resources()?;
+        let resources = self
+            .store
+            .load()?
+            .managed
+            .get(&instance.id)
+            .cloned()
+            .context("Database migration needs verification")?;
+        if resources.containers.len() == 2 {
+            self.remember_endpoint(&instance)?;
+            for id in resources.containers.values() {
+                self.docker()?.output(&strings(&["start", id]), SHORT)?;
+            }
+        } else {
+            instance.dynamic_ports = false;
+            ensure!(
+                instance.ports.iter().all(|p| *p > 0),
+                "Published database ports must be verified before recreation"
+            );
+            self.write_config(&instance, None)?;
+            self.compose(
+                &instance,
+                &[
+                    "up",
+                    "-d",
+                    "--no-build",
+                    "--pull",
+                    "never",
+                    "mysql",
+                    "clickhouse",
+                ],
+            )?;
+        }
         self.follow(&instance);
         if let Err(error) = self.wait_ready(&instance) {
             let _ = self.stop_all();
@@ -1072,10 +1011,6 @@ impl Manager {
         saved.active = Some(instance.clone());
         self.store.save(&saved)?;
         self.change(|s| s.active = Some(instance.clone()));
-        if let Err(error) = self.start_application(&instance, true) {
-            let _ = self.stop_all();
-            return Err(error);
-        }
         self.change(|s| s.running = [true; 2]);
         Ok(())
     }
@@ -1095,42 +1030,28 @@ impl Manager {
         {
             self.remove_instance(instance)?;
         }
-        saved = Default::default();
-        if let Some((_, id, _)) = &self.store.scope {
-            let names = self.docker.output(
-                &strings(&[
-                    "volume",
-                    "ls",
-                    "--format",
-                    "{{.Name}}",
-                    "--filter",
-                    &format!("label={OWNER_LABEL}={}", self.store.owner),
-                    "--filter",
-                    &format!("label=ru.mentormarketplace.sandbox-prepare.sandbox={id}"),
-                ]),
-                SHORT,
-            )?;
-            for name in names.lines().filter(|name| !name.is_empty()) {
-                let value: Value = serde_json::from_str(
-                    &self
-                        .docker
-                        .output(&strings(&["volume", "inspect", name]), SHORT)?,
-                )?;
-                ensure!(
-                    value[0]["Labels"][OWNER_LABEL].as_str() == Some(&self.store.owner)
-                        && value[0]["Labels"]["ru.mentormarketplace.sandbox-prepare.sandbox"]
-                            .as_str()
-                            == Some(id.as_str()),
-                    "Refusing to remove foreign application data"
-                );
-                self.docker
-                    .output(&strings(&["volume", "rm", name]), SHORT)?;
-            }
-            let data = self.store.root.join("application-data");
-            if data.is_dir() {
-                fs::remove_dir_all(data)?;
+        // A stable network can belong to an already retired generation. Use its registry proof,
+        // and remove it only after all DB containers are gone and no external consumer remains.
+        let mut networks = self.inventory("network")?;
+        for (generation, resources) in &saved.managed {
+            for network in &resources.networks {
+                if !networks.contains(network) {
+                    continue;
+                }
+                let value = self.inspect("network", network)?;
+                if value["Labels"][OWNER_LABEL] == self.store.owner
+                    && value["Labels"][INSTANCE_LABEL] == *generation
+                    && value["Containers"]
+                        .as_object()
+                        .is_some_and(|c| c.is_empty())
+                {
+                    self.docker()?
+                        .output(&strings(&["network", "rm", network]), SHORT)?;
+                    networks.retain(|n| n != network);
+                }
             }
         }
+        saved = Default::default();
         self.store.save(&saved)?;
         self.change(|s| {
             s.active = None;
@@ -1153,10 +1074,19 @@ impl Manager {
             &catalog.sandbox(id)?,
             cancel,
         )?;
+        if review.can_delete
+            && let Some(directory) = &review.directory
+            && let Err(error) = self.worktree_unused(directory)
+        {
+            review.can_delete = false;
+            review.warning = Some(format!("{error:#}"));
+        }
         use sha2::{Digest, Sha256};
         let mut identity = Sha256::new();
         identity.update(review.identity);
-        identity.update(serde_json::to_vec(&self.store.load()?)?);
+        let mut saved = self.store.load()?;
+        saved.managed.clear();
+        identity.update(serde_json::to_vec(&saved)?);
         review.identity = identity.finalize().into();
         Ok(review)
     }
@@ -1185,6 +1115,7 @@ impl Manager {
         if approval.worktree == WorktreeRemoval::Delete {
             let (catalog, id, project) =
                 self.store.scope.as_ref().context("Sandbox is not scoped")?;
+            self.worktree_unused(&review.directory.clone().context("Worktree missing")?)?;
             self.stage("Removing confirmed worktree…");
             sandbox_projects::git::Git::default().remove_reviewed_worktree(
                 catalog,
@@ -1202,96 +1133,7 @@ impl Manager {
         Ok(())
     }
     fn remove_instance(&self, instance: &Instance) -> Result<()> {
-        self.store.validate(instance)?;
-        let ids = self.docker.output(
-            &strings(&[
-                "ps",
-                "-aq",
-                "--filter",
-                &format!("label={OWNER_LABEL}={}", self.store.owner),
-                "--filter",
-                &format!("label={INSTANCE_LABEL}={}", instance.id),
-            ]),
-            SHORT,
-        )?;
-        let ids: Vec<_> = ids.lines().filter(|l| !l.is_empty()).collect();
-        if !ids.is_empty() {
-            let mut args = strings(&["rm", "-f", "-v"]);
-            args.extend(ids.iter().map(|id| (*id).into()));
-            self.docker.output(&args, SHORT)?;
-        }
-        let volumes = self.docker.capture(
-            &strings(&["volume", "ls", "--format", "{{.Name}}"]),
-            &Default::default(),
-            &self.cancel,
-            SHORT,
-        )?;
-        for index in 0..2 {
-            let volume = self.store.volume(instance, index);
-            if volumes.lines().any(|name| name == volume) {
-                let output = self
-                    .docker
-                    .output(&strings(&["volume", "inspect", &volume]), SHORT)?;
-                let value: Value = serde_json::from_str(&output)?;
-                ensure!(
-                    value[0]["Labels"][OWNER_LABEL].as_str() == Some(&self.store.owner),
-                    "Refusing to remove a foreign Docker volume"
-                );
-                self.docker
-                    .output(&strings(&["volume", "rm", &volume]), SHORT)?;
-            }
-        }
-        let network = format!("{}_default", instance.project);
-        let networks = self
-            .docker
-            .output(&strings(&["network", "ls", "--format", "{{.Name}}"]), SHORT)?;
-        if networks.lines().any(|name| name == network) {
-            let output = self
-                .docker
-                .output(&strings(&["network", "inspect", &network]), SHORT)?;
-            let value: Value = serde_json::from_str(&output)?;
-            ensure!(
-                value[0]["Labels"][OWNER_LABEL].as_str() == Some(&self.store.owner),
-                "Refusing to remove a foreign network"
-            );
-            self.docker
-                .output(&strings(&["network", "rm", &network]), SHORT)?;
-        }
-        for kind in ["network", "volume"] {
-            let names = self.docker.output(
-                &strings(&[
-                    kind,
-                    "ls",
-                    "--format",
-                    "{{.Name}}",
-                    "--filter",
-                    &format!("label={OWNER_LABEL}={}", self.store.owner),
-                    "--filter",
-                    &format!("label={INSTANCE_LABEL}={}", instance.id),
-                ]),
-                SHORT,
-            )?;
-            for name in names.lines().filter(|name| !name.is_empty()) {
-                let inspected = self
-                    .docker
-                    .output(&strings(&[kind, "inspect", name]), SHORT)?;
-                let resource: Value = serde_json::from_str(&inspected)?;
-                ensure!(
-                    resource[0]["Labels"][OWNER_LABEL].as_str() == Some(&self.store.owner)
-                        && resource[0]["Labels"][INSTANCE_LABEL].as_str() == Some(&instance.id),
-                    "Refusing to remove a foreign resource"
-                );
-                self.docker.output(&strings(&[kind, "rm", name]), SHORT)?;
-            }
-        }
-        if let Some((catalog, id, _)) = &self.store.scope {
-            catalog.remove_generation_plan(id, &instance.id)?;
-        }
-        let directory = self.store.directory(instance)?;
-        if directory.exists() {
-            fs::remove_dir_all(directory)?;
-        }
-        Ok(())
+        self.remove_database_resources(instance)
     }
     fn stop_followers(&self) {
         *self.followed.lock().unwrap() = None;
@@ -1316,23 +1158,19 @@ impl Manager {
         }
         self.stop_followers();
         *self.followed.lock().unwrap() = Some(instance.id.clone());
-        let mut services = vec![
+        let services = vec![
             ("mysql".to_owned(), self.store.container(instance, "mysql")),
             (
                 "clickhouse".to_owned(),
                 self.store.container(instance, "clickhouse"),
             ),
         ];
-        if let Ok(Some(plan)) = self.plan(instance) {
-            services.extend(plan.application_services.into_iter().map(|service| {
-                let name = format!("{}-app-{service}", instance.project);
-                (service, name)
-            }));
-        }
         for (service, name) in services {
             let cancel = Arc::new(AtomicBool::new(false));
             let signal = cancel.clone();
-            let docker = self.docker.clone();
+            let Ok(docker) = self.docker() else {
+                return;
+            };
             let logs = self.logs.clone();
             let task = thread::spawn(move || {
                 let _ = docker.run(
@@ -1354,7 +1192,7 @@ impl Manager {
         self.cancel.store(true, Ordering::Release);
         self.change(|s| {
             s.shutting_down = true;
-            s.stage = "Stopping sandbox before exit…".into();
+            s.stage = "Finishing operations before exit…".into();
         });
         let manager = self.clone();
         thread::spawn(move || {
@@ -1385,11 +1223,7 @@ impl Manager {
             !self.snapshot().busy,
             "Background restore is still stopping"
         );
-        // No resources ever created: do not require a running Docker engine to exit.
-        let saved = self.store.load()?;
-        if saved.active.is_some() || saved.pending.is_some() || !saved.retired.is_empty() {
-            self.stop_all()?;
-        }
+        self.stop_followers(); // DBs remain running; only subscriptions belong to the GUI.
         self.logs.flush();
         self.disarm_watchdog();
         Ok(())
@@ -1397,7 +1231,7 @@ impl Manager {
     fn arm_watchdog(&self) -> Result<()> {
         *self.watchdog.lock().unwrap() = Some(Watchdog::arm(
             &self.store.owner,
-            &self.docker,
+            &self.docker()?,
             &self.session,
         )?);
         Ok(())
@@ -1464,23 +1298,7 @@ impl Manager {
             "set -eu\nmkdir -p /backups\nchown clickhouse:clickhouse /backups\ninstall -m 644 /run/sandbox/ch-config.xml /etc/clickhouse-server/config.d/sandbox.xml\ninstall -m 644 /run/sandbox/ch-users.xml /etc/clickhouse-server/users.d/sandbox.xml\ninstall -m 600 -o clickhouse -g clickhouse /run/sandbox/ch-client.xml /tmp/sandbox-client.xml\nexec /entrypoint.sh\n",
         )?;
         let base = compose_definition(&self.store, instance, archive, &self.session)?;
-        let compose = if let Some((catalog, id, project)) = &self.store.scope {
-            let mut plan = sandbox_projects::compose::build(
-                catalog,
-                &catalog.project(project)?,
-                &catalog.sandbox(id)?,
-                &instance.id,
-                base,
-                &self.cancel,
-            )?;
-            if archive.is_none() {
-                plan.detach_backup()?;
-            }
-            catalog.save_generation_plan(id, &instance.id, &plan)?;
-            plan.document
-        } else {
-            base
-        };
+        let compose = base;
 
         service_file(
             &directory,
@@ -1508,8 +1326,7 @@ fn compose_definition(
         .display()
         .to_string()
         .replace('$', "$$");
-    let mut labels =
-        json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session});
+    let mut labels = json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session,"ru.mentormarketplace.sandbox-prepare.role":"managed_database"});
     if let Some((_, sandbox, project)) = &store.scope {
         labels["ru.mentormarketplace.sandbox-prepare.sandbox"] = json!(sandbox.as_str());
         labels["ru.mentormarketplace.sandbox-prepare.project"] = json!(project.as_str());
@@ -1527,10 +1344,22 @@ fn compose_definition(
     } else {
         instance.ports
     };
-    Ok(json!({"name":instance.project,"services":{
+    let mut document = json!({"name":instance.project,"services":{
         "mysql":{"image":MYSQL_IMAGE,"container_name":store.container(instance,"mysql"),"user":"0:0","entrypoint":["/bin/bash","/run/sandbox/mysql-entry.sh"],"restart":"no","labels":labels,"mem_limit":"2g","stop_grace_period":"20s","ports":[format!("127.0.0.1:{}:3306",ports[0])],"volumes":[bind,{"type":"volume","source":"mysql-data","target":"/var/lib/mysql"}],"logging":{"driver":"json-file","options":{"max-size":"10m","max-file":"3"}}},
         "clickhouse":{"image":CH_IMAGE,"container_name":store.container(instance,"clickhouse"),"user":"0:0","entrypoint":["/bin/bash","/run/sandbox/ch-entry.sh"],"restart":"no","labels":labels,"mem_limit":"3g","stop_grace_period":"20s","ports":[format!("127.0.0.1:{}:8123",ports[1]),format!("127.0.0.1:{}:9000",ports[2])],"volumes":ch_mounts,"logging":{"driver":"json-file","options":{"max-size":"10m","max-file":"3"}}}
-    },"volumes":{"mysql-data":{"name":store.volume(instance,0),"labels":labels},"clickhouse-data":{"name":store.volume(instance,1),"labels":labels}},"networks":{"default":{"labels":labels}}}))
+    },"volumes":{"mysql-data":{"name":store.volume(instance,0),"labels":labels},"clickhouse-data":{"name":store.volume(instance,1),"labels":labels}},"networks":{"default":{"labels":labels}}});
+    if !instance.dynamic_ports
+        && let Some(endpoint) = store.load()?.endpoint
+    {
+        document["networks"]["default"] = json!({"external":true,"name":endpoint.network});
+        document["services"]["mysql"]["ports"] = json!([{"target":3306,"published":endpoint.ports[0].to_string(),"host_ip":endpoint.hosts[0],"protocol":"tcp"}]);
+        document["services"]["clickhouse"]["ports"] = json!([{"target":8123,"published":endpoint.ports[1].to_string(),"host_ip":endpoint.hosts[1],"protocol":"tcp"},{"target":9000,"published":endpoint.ports[2].to_string(),"host_ip":endpoint.hosts[2],"protocol":"tcp"}]);
+        for (i, role) in ["mysql", "clickhouse"].iter().enumerate() {
+            document["services"][*role]["networks"] =
+                json!({"default":{"aliases":[endpoint.aliases[i]]}});
+        }
+    }
+    Ok(document)
 }
 struct CountedReader<R> {
     inner: R,
@@ -1576,33 +1405,11 @@ pub fn watchdog_mode() -> bool {
     if input == "clean" {
         return true;
     }
-    let docker = Docker {
-        binary: args[3].clone().into(),
-    };
     let session = args[4].to_string_lossy();
     if !crate::sandbox_store::valid_id(&session) {
         return true;
     }
-    for _ in 0..3 {
-        if let Ok(ids) = docker.output(
-            &strings(&[
-                "ps",
-                "-q",
-                "--filter",
-                &format!("label={OWNER_LABEL}={owner}"),
-                "--filter",
-                &format!("label={SESSION_LABEL}={session}"),
-            ]),
-            SHORT,
-        ) {
-            let mut args = strings(&["stop", "--timeout", "15"]);
-            args.extend(ids.lines().filter(|id| !id.is_empty()).map(str::to_owned));
-            if args.len() == 3 || docker.output(&args, Duration::from_secs(45)).is_ok() {
-                break;
-            }
-        }
-        thread::sleep(Duration::from_secs(2));
-    }
+    // New watchdogs never stop active databases or external applications.
     true
 }
 

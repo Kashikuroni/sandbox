@@ -80,10 +80,10 @@ fn changes(status: &str) -> Vec<LocalChange> {
             _ => "Modified",
         };
         let mut path = path.to_owned();
-        if code.contains(['R', 'C']) {
-            if let Some(from) = fields.next() {
-                path = format!("{from} → {path}");
-            }
+        if code.contains(['R', 'C'])
+            && let Some(from) = fields.next()
+        {
+            path = format!("{from} → {path}");
         }
         result.push(LocalChange {
             status: label.into(),
@@ -315,6 +315,7 @@ mod tests {
         let path = &fixture.sandbox.source.as_ref().unwrap().directory;
         fs::write(path.join("file"), "edited")?;
         fs::write(path.join("notes.txt"), "keep")?;
+        fs::write(path.join(".env"), "local settings")?;
         let review = git.review_removal(
             &fixture.catalog,
             &fixture.project,

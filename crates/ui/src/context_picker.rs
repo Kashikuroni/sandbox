@@ -335,7 +335,8 @@ impl ContextPicker {
                     .into_any_element(),
             );
         }
-        let menu = div()
+
+        div()
             .id("context-menu")
             .occlude()
             .flex()
@@ -451,8 +452,7 @@ impl ContextPicker {
                                 .child(action.label)
                         })),
                 )
-            });
-        menu
+            })
     }
     /// Render at the owning menu's overlay layer: GPUI cannot defer a draw inside another deferred draw.
     pub fn submenu_popup(

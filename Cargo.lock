@@ -5535,6 +5535,7 @@ name = "sandbox_runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "sandbox_backups",
  "sandbox_core",
  "sandbox_platform",
@@ -5542,6 +5543,8 @@ dependencies = [
  "sandbox_sandboxes",
  "sandbox_settings",
  "sandbox_telemetry",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

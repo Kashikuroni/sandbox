@@ -176,6 +176,9 @@ impl TextInput {
         }
         cx.stop_propagation();
     }
+    pub fn set_placeholder(&mut self, value: &str) {
+        self.placeholder = value.to_owned().into();
+    }
     pub fn value(&self) -> String {
         self.content.to_string()
     }

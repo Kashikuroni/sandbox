@@ -28,6 +28,7 @@ impl Default for Git {
     fn default() -> Self {
         Self {
             runner: Docker {
+                endpoint: None,
                 binary: PathBuf::from("git"),
             },
         }
@@ -302,7 +303,6 @@ impl Git {
         };
         sandbox.source = Some(selection.clone());
         catalog.save_sandbox(sandbox)?;
-        crate::local_environment::prepare(catalog, project, sandbox, cancel)?;
         Ok(selection)
     }
     /// False means the user's work was retained. Branches are never deleted here.
@@ -487,7 +487,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn managed_worktrees_receive_local_environment_without_replacing_branch_files() -> Result<()> {
+    fn managed_worktrees_do_not_automatically_copy_local_environment() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "sandbox-env-git-{}",
             sandbox_platform::docker::nonce()?
@@ -532,14 +532,8 @@ mod tests {
             },
             &cancel,
         )?;
-        assert_eq!(
-            fs::read_to_string(selected.directory.join("envs/.env"))?,
-            "TOKEN=local-secret"
-        );
-        assert_eq!(
-            fs::read_to_string(selected.directory.join(".env.local"))?,
-            "DB_NAME=fixture"
-        );
+        assert!(!selected.directory.join("envs/.env").exists());
+        assert!(!selected.directory.join(".env.local").exists());
         assert_eq!(
             fs::read_to_string(selected.directory.join(".env.example"))?,
             "committed template"
@@ -553,7 +547,7 @@ mod tests {
             selected.directory.join(".env.local"),
             "own worktree settings",
         )?;
-        fs::remove_file(selected.directory.join("envs/.env"))?;
+
         crate::local_environment::prepare(&catalog, &project, &sandbox, &cancel)?;
         assert_eq!(
             fs::read_to_string(selected.directory.join("envs/.env"))?,

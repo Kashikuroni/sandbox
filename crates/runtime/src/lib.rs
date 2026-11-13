@@ -8,7 +8,7 @@ use sandbox_core::{
 use sandbox_platform::{
     catalog::Catalog,
     database::database_path,
-    docker::{self, Docker},
+    docker::{self},
 };
 use sandbox_sandboxes::sandbox::{Manager, Watchdog};
 use sandbox_settings::settings::Settings;
@@ -34,6 +34,7 @@ pub struct Runtime {
     pub operations: Arc<Operations>,
     pub limit: Arc<RestoreLimit>,
     controllers: Mutex<BTreeMap<SandboxId, Arc<Manager>>>,
+    observers: Mutex<BTreeMap<SandboxId, Arc<monitoring::Observer>>>,
     backups: Mutex<BTreeMap<ProjectId, Arc<Backups>>>,
     session: String,
     process_memory: Arc<sandbox_telemetry::process_log::Memory>,
@@ -47,6 +48,7 @@ pub struct Runtime {
     source_gate: Mutex<()>,
 }
 pub mod launch;
+pub mod monitoring;
 impl Runtime {
     pub fn open(handle: tokio::runtime::Handle, settings: &Settings) -> Result<Arc<Self>> {
         // Native previews use disposable data and no helper sharing the app bundle identity.
@@ -72,22 +74,16 @@ impl Runtime {
             .open(root.join("sandboxes/.lock"))?;
         lock.try_lock()
             .context("Another Sandbox Prepare instance is managing these resources")?;
+        sandbox_platform::docker_connection::reject_legacy_watchdog(&database)?;
         let catalog = Catalog::open(database)?;
         let session = docker::nonce()?;
-        let guard = if watchdog {
-            Some(Watchdog::arm(
-                &catalog.owner,
-                &Docker::discover(),
-                &session,
-            )?)
-        } else {
-            None
-        };
+        let guard = None; // Active databases and external applications outlive the GUI.
         let runtime = Arc::new(Self {
             catalog,
             operations: Operations::new(handle),
             limit: RestoreLimit::new(settings.max_parallel_restores),
             controllers: Mutex::new(BTreeMap::new()),
+            observers: Mutex::new(BTreeMap::new()),
             backups: Mutex::new(BTreeMap::new()),
             session,
             process_memory: Arc::new(Default::default()),
@@ -106,6 +102,7 @@ impl Runtime {
         }
         for sandbox in runtime.catalog.sandboxes()? {
             runtime.manager(&sandbox.id)?;
+            runtime.observer(&sandbox.id)?;
         }
         runtime.configure(settings);
         if watchdog {
@@ -272,30 +269,21 @@ impl Runtime {
             }
         }
         let mut sandbox = self.catalog.create_sandbox(project.id.clone(), name)?;
-        if let Some(mode) = mode {
-            if let Err(error) = git.prepare_from(
+        if let Some(mode) = mode
+            && let Err(error) = git.prepare_from(
                 &self.catalog,
                 &project,
                 &mut sandbox,
                 mode,
                 base_revision,
                 cancel,
-            ) {
-                // Keep owned worktrees for reconciliation; an empty failed draft owns no resources.
-                if sandbox.source.is_none() {
-                    self.catalog.remove_sandbox(&sandbox.id)?;
-                }
-                return Err(error);
+            )
+        {
+            // Keep owned worktrees for reconciliation; an empty failed draft owns no resources.
+            if sandbox.source.is_none() {
+                self.catalog.remove_sandbox(&sandbox.id)?;
             }
-        }
-        if let Some(source) = &sandbox.source {
-            if let Some(profile) = self.catalog.launch_profile(&sandbox.project_id)? {
-                sandbox.compose = Some(sandbox_projects::launch_profile::resolve_paths(
-                    profile,
-                    &source.directory,
-                ));
-                self.catalog.save_sandbox(&sandbox)?;
-            }
+            return Err(error);
         }
         self.manager(&sandbox.id)?;
         Ok(sandbox)
@@ -335,70 +323,54 @@ impl Runtime {
             anyhow::bail!(error);
         }
         self.controllers.lock().unwrap().remove(id);
+        if let Some(observer) = self.observers.lock().unwrap().remove(id) {
+            observer.stop();
+        }
+        self.catalog.save_setting(
+            &format!("monitor:{id}"),
+            &monitoring::Configuration::default(),
+        )?;
         Ok(())
     }
     pub fn configure_sandbox(&self, id: &SandboxId, spec: ComposeLaunchSpec) -> Result<()> {
-        ensure!(!self.is_stopping(), "Application is shutting down");
-        let manager = self.manager(id)?;
-        ensure!(
-            !manager.snapshot().busy,
-            "Wait for the sandbox operation to finish"
-        );
-        let mut sandbox = self.catalog.sandbox(id)?;
-        sandbox.compose = Some(spec);
-        manager.save_configuration(|| self.catalog.save_sandbox(&sandbox))
+        let _ = (id, spec);
+        anyhow::bail!("Automatic project launch is inactive")
     }
     fn watch_docker(self: &Arc<Self>) -> Result<()> {
-        let runtime = Arc::downgrade(self);
-        let owner = self.catalog.owner.clone();
+        let weak = Arc::downgrade(self);
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
         self.operations.spawn_blocking(
             Scope::default(),
-            "Observe Docker events",
+            "Observe database state",
             cancel,
             move |_| {
-                let docker = Docker::discover();
                 while !signal.load(Ordering::Acquire) {
-                    let result = docker.run(
-                        &docker::strings(&[
-                            "events",
-                            "--filter",
-                            &format!("label=ru.mentormarketplace.sandbox-prepare.owner={owner}"),
-                            "--format",
-                            "{{json .}}",
-                        ]),
-                        None,
-                        &signal,
-                        std::time::Duration::from_secs(60),
-                        |_| {
-                            if let Some(runtime) = runtime.upgrade() {
-                                let controllers: Vec<_> = runtime
-                                    .controllers
-                                    .lock()
-                                    .unwrap()
-                                    .values()
-                                    .cloned()
-                                    .collect();
-                                for manager in controllers {
-                                    manager.launch(sandbox_sandboxes::sandbox::Action::Refresh);
-                                }
-                            }
-                        },
-                    );
-                    if result.is_err() {
-                        for _ in 0..50 {
-                            if signal.load(Ordering::Acquire) {
-                                break;
-                            }
-                            thread::sleep(std::time::Duration::from_millis(100));
+                    if let Some(runtime) = weak.upgrade() {
+                        for manager in runtime.controllers.lock().unwrap().values() {
+                            manager.launch(sandbox_sandboxes::sandbox::Action::Refresh);
                         }
+                    }
+                    for _ in 0..50 {
+                        if signal.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        thread::sleep(std::time::Duration::from_millis(100));
                     }
                 }
                 Ok(())
             },
         )?;
         Ok(())
+    }
+    pub fn observer(&self, id: &SandboxId) -> Result<Arc<monitoring::Observer>> {
+        ensure!(!self.is_stopping(), "Application is shutting down");
+        self.catalog.sandbox(id)?;
+        let mut observers = self.observers.lock().unwrap();
+        Ok(observers
+            .entry(id.clone())
+            .or_insert_with(|| monitoring::Observer::new(self.catalog.clone(), id.clone()))
+            .clone())
     }
     pub fn backups(&self, id: &ProjectId) -> Result<Arc<Backups>> {
         let mut services = self.backups.lock().unwrap();
@@ -445,6 +417,12 @@ impl Runtime {
                 .configure(settings.current_log_limit, settings.logging);
         }
     }
+    pub fn database_operation_running(&self) -> bool {
+        self.controllers.lock().unwrap().values().any(|m| {
+            let s = m.snapshot();
+            s.busy && s.lifecycle
+        })
+    }
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
@@ -478,7 +456,7 @@ impl Runtime {
                 },
                 Err(error) => Shutdown {
                     error: Some(format!(
-                        "Could not stop all sandboxes: {error:#}. Close again to retry."
+                        "Could not finish background operations: {error:#}. Close again to retry."
                     )),
                     ..Default::default()
                 },
@@ -490,6 +468,9 @@ impl Runtime {
         let _gate = self.shutdown_gate.lock().unwrap();
         self.stopping.store(true, Ordering::Release);
         self.operations.stop();
+        for observer in self.observers.lock().unwrap().values() {
+            observer.join();
+        }
         self.operations.handle().block_on(self.operations.join());
         let controllers: Vec<_> = self.controllers.lock().unwrap().values().cloned().collect();
         let results = thread::scope(|scope| {
@@ -617,17 +598,9 @@ mod tests {
             &AtomicBool::new(false),
         )?;
         assert_ne!(isolated.id, ids[0]);
-        assert_eq!(isolated.compose.as_ref().unwrap().files, profile.files);
-        assert_eq!(
-            isolated
-                .compose
-                .as_ref()
-                .unwrap()
-                .automatic_connections
-                .as_ref()
-                .unwrap()
-                .clickhouse,
-            "analytics"
+        assert!(
+            isolated.compose.is_none(),
+            "Legacy launch profiles must remain inactive"
         );
         assert!(isolated.source.as_ref().unwrap().owned);
         let reopened = app.open_working_copy(
@@ -701,6 +674,7 @@ mod tests {
 #[cfg(test)]
 mod docker_tests {
     use super::*;
+    use sandbox_platform::docker::Docker;
     use sandbox_sandboxes::{
         sandbox::MYSQL_IMAGE,
         sandbox_store::{Instance, Saved},
@@ -724,7 +698,7 @@ mod docker_tests {
     }
     #[test]
     #[ignore = "Requires Docker; starts only disposable sleeping containers, no database data"]
-    fn global_shutdown_stops_all_owned_services_and_keeps_an_unowned_generation() -> Result<()> {
+    fn global_shutdown_keeps_all_database_and_legacy_application_containers() -> Result<()> {
         let root =
             std::env::temp_dir().join(format!("sandbox-runtime-docker-{}", docker::nonce()?));
         let executor = tokio::runtime::Runtime::new()?;
@@ -823,10 +797,7 @@ mod docker_tests {
                 &docker::strings(&["inspect", "--format", "{{.State.Running}}", name]),
                 Duration::from_secs(10),
             )?;
-            assert_eq!(
-                running.trim(),
-                if *name == foreign { "true" } else { "false" }
-            );
+            assert_eq!(running.trim(), "true");
         }
         drop(app);
         drop(cleanup);
