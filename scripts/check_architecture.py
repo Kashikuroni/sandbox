@@ -23,7 +23,7 @@ ALLOWED = {
         "sandbox_core", "sandbox_ui", "sandbox_settings", "sandbox_platform",
         "sandbox_telemetry", "sandbox_backups", "sandbox_sandboxes", "sandbox_runtime",
     },
-    "sandbox-prepare": {
+    "sandbox": {
         "sandbox_workspace", "sandbox_runtime", "sandbox_sandboxes",
     },
 }

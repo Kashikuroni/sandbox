@@ -5459,7 +5459,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "sandbox-prepare"
+name = "sandbox"
 version = "0.1.0"
 dependencies = [
  "sandbox_workspace",

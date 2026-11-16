@@ -44,8 +44,8 @@ impl Runtime {
     pub fn open(handle: tokio::runtime::Handle, settings: &Settings) -> Result<Arc<Self>> {
         // Native previews use disposable data and no helper sharing the app bundle identity.
         let preview = cfg!(debug_assertions)
-            && std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
-            && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some();
+            && std::env::var_os("SANDBOX_TEST_DATA_DIR").is_some()
+            && std::env::var_os("SANDBOX_UI_PREVIEW").is_some();
         Self::at(database_path()?, handle, settings, !preview)
     }
     pub fn at(
@@ -64,7 +64,7 @@ impl Runtime {
             .write(true)
             .open(root.join("sandboxes/.lock"))?;
         lock.try_lock()
-            .context("Another Sandbox Prepare instance is managing these resources")?;
+            .context("Another Sandbox instance is managing these resources")?;
         let catalog = Catalog::open(database)?;
         let session = docker::nonce()?;
         let operations = Operations::new(handle);
@@ -303,12 +303,9 @@ mod docker_tests {
                     "--network",
                     "none",
                     "--label",
-                    &format!(
-                        "ru.mentormarketplace.sandbox-prepare.owner={}",
-                        app.catalog.owner
-                    ),
+                    &format!("ru.mentormarketplace.sandbox.owner={}", app.catalog.owner),
                     "--label",
-                    &format!("ru.mentormarketplace.sandbox-prepare.instance={id}"),
+                    &format!("ru.mentormarketplace.sandbox.instance={id}"),
                     "--entrypoint",
                     "sleep",
                     MYSQL_IMAGE,
@@ -328,12 +325,9 @@ mod docker_tests {
                 "--network",
                 "none",
                 "--label",
-                &format!(
-                    "ru.mentormarketplace.sandbox-prepare.owner={}",
-                    app.catalog.owner
-                ),
+                &format!("ru.mentormarketplace.sandbox.owner={}", app.catalog.owner),
                 "--label",
-                "ru.mentormarketplace.sandbox-prepare.instance=unowned",
+                "ru.mentormarketplace.sandbox.instance=unowned",
                 "--entrypoint",
                 "sleep",
                 MYSQL_IMAGE,

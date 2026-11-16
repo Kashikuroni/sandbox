@@ -372,7 +372,7 @@ fn database_container(
     let image = value["Image"].as_str().unwrap_or("");
     value["Labels"][OWNER_LABEL] == owner
         && value["Labels"][INSTANCE_LABEL] == instance
-        && value["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] != "application"
+        && value["Labels"]["ru.mentormarketplace.sandbox.role"] != "application"
         && image.starts_with(if role == "mysql" {
             "percona/percona-server:"
         } else {
@@ -394,7 +394,7 @@ fn database_container(
 fn restore_helper(value: &Value, owner: &str, instance: &str, volume: &str) -> bool {
     value["Labels"][OWNER_LABEL] == owner
         && value["Labels"][INSTANCE_LABEL] == instance
-        && value["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] == "restore_helper"
+        && value["Labels"]["ru.mentormarketplace.sandbox.role"] == "restore_helper"
         && value["Image"]
             .as_str()
             .is_some_and(|i| i.starts_with("percona/percona-xtrabackup:"))
@@ -411,9 +411,9 @@ mod tests {
     fn owner_label_alone_never_authorizes_application_deletion() {
         let mut v = json!({"Labels":{OWNER_LABEL:"o",INSTANCE_LABEL:"g"},"Image":"percona/percona-server:8.4","Mounts":[{"Type":"volume","Name":"v","Destination":"/var/lib/mysql"}]});
         assert!(database_container(&v, "o", "g", "mysql", "v"));
-        v["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] = json!("application");
+        v["Labels"]["ru.mentormarketplace.sandbox.role"] = json!("application");
         assert!(!database_container(&v, "o", "g", "mysql", "v"));
-        v["Labels"]["ru.mentormarketplace.sandbox-prepare.role"] = json!("managed_database");
+        v["Labels"]["ru.mentormarketplace.sandbox.role"] = json!("managed_database");
         v["Mounts"][0]["Name"] = json!("other");
         assert!(!database_container(&v, "o", "g", "mysql", "v"));
     }

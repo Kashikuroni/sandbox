@@ -110,7 +110,7 @@ impl Settings {
 
 fn settings_path() -> Result<PathBuf> {
     #[cfg(debug_assertions)]
-    if let Some(directory) = env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR") {
+    if let Some(directory) = env::var_os("SANDBOX_TEST_DATA_DIR") {
         return Ok(PathBuf::from(directory).join("settings.json"));
     }
     let config_dir = if let Some(path) = env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
@@ -129,7 +129,7 @@ fn settings_path() -> Result<PathBuf> {
             home.join(".config")
         }
     };
-    Ok(config_dir.join("sandbox-prepare/settings.json"))
+    Ok(config_dir.join("sandbox/settings.json"))
 }
 
 pub struct SettingsModel {

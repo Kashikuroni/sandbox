@@ -202,9 +202,9 @@ impl Workspace {
             resizing_logs: None,
         };
         #[cfg(debug_assertions)]
-        if std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
-            && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some()
-            && let Ok("sandbox") = std::env::var("SANDBOX_PREPARE_UI_PREVIEW_SCREEN").as_deref()
+        if std::env::var_os("SANDBOX_TEST_DATA_DIR").is_some()
+            && std::env::var_os("SANDBOX_UI_PREVIEW").is_some()
+            && let Ok("sandbox") = std::env::var("SANDBOX_UI_PREVIEW_SCREEN").as_deref()
         {
             workspace.active_section = Section::Sandboxes;
         }
@@ -256,7 +256,7 @@ impl Workspace {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.), px(500.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Settings — Sandbox Prepare".into()),
+                    title: Some("Settings — Sandbox".into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
@@ -647,7 +647,7 @@ pub fn run() {
         Ok(application) => application,
         Err(error) => {
             tracing::error!(target:"app::startup",%error,"Could not open application runtime");
-            eprintln!("Could not start Sandbox Prepare: {error:#}");
+            eprintln!("Could not start Sandbox: {error:#}");
             return;
         }
     };
@@ -657,11 +657,11 @@ pub fn run() {
             titlebar::register_font(cx).expect("Register bundled Zed UI font");
             text_input::bind_keys(cx);
             cx.set_menus(vec![gpui::Menu {
-                name: "Sandbox Prepare".into(),
+                name: "Sandbox".into(),
                 items: vec![
                     gpui::MenuItem::action("Settings…", OpenSettings),
                     gpui::MenuItem::separator(),
-                    gpui::MenuItem::action("Quit Sandbox Prepare", QuitSandbox),
+                    gpui::MenuItem::action("Quit Sandbox", QuitSandbox),
                 ],
             }]);
             cx.bind_keys([
@@ -681,9 +681,9 @@ pub fn run() {
 
             let mut initial_size = size(px(1100.0), px(720.0));
             if cfg!(debug_assertions)
-                && std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
-                && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some()
-                && std::env::var("SANDBOX_PREPARE_UI_PREVIEW_SIZE").as_deref() == Ok("minimum")
+                && std::env::var_os("SANDBOX_TEST_DATA_DIR").is_some()
+                && std::env::var_os("SANDBOX_UI_PREVIEW").is_some()
+                && std::env::var("SANDBOX_UI_PREVIEW_SIZE").as_deref() == Ok("minimum")
             {
                 initial_size = size(px(640.), px(400.));
             }
@@ -695,7 +695,7 @@ pub fn run() {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(px(640.0), px(400.0))),
                         titlebar: Some(TitlebarOptions {
-                            title: Some("Sandbox Prepare".into()),
+                            title: Some("Sandbox".into()),
                             appears_transparent: true,
                             traffic_light_position: Some(gpui::point(px(9.), px(9.))),
                         }),

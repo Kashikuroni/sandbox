@@ -24,9 +24,9 @@ pub const MYSQL_IMAGE: &str = "percona/percona-server:8.4.11-11@sha256:95d276d7f
 pub const CH_IMAGE: &str = "clickhouse/clickhouse-server:26.8.19.9@sha256:3ddc359dd4c29921f1b926559344c14c7d98f024e1db9d9d02926e182426fba2";
 pub const XB_IMAGE: &str = "percona/percona-xtrabackup:8.4@sha256:3b8032f97ba8e5c184803d0b644a893e80a613a9ca7806eb386aa5fb313778ff";
 mod managed;
-const OWNER_LABEL: &str = "ru.mentormarketplace.sandbox-prepare.owner";
-const SESSION_LABEL: &str = "ru.mentormarketplace.sandbox-prepare.session";
-const INSTANCE_LABEL: &str = "ru.mentormarketplace.sandbox-prepare.instance";
+const OWNER_LABEL: &str = "ru.mentormarketplace.sandbox.owner";
+const SESSION_LABEL: &str = "ru.mentormarketplace.sandbox.session";
+const INSTANCE_LABEL: &str = "ru.mentormarketplace.sandbox.instance";
 const SHORT: Duration = Duration::from_secs(30);
 const LONG: Duration = Duration::from_secs(4 * 60 * 60);
 
@@ -720,7 +720,7 @@ impl Manager {
             "--label",
             &format!("{SESSION_LABEL}={}", self.session),
             "--label",
-            "ru.mentormarketplace.sandbox-prepare.role=restore_helper",
+            "ru.mentormarketplace.sandbox.role=restore_helper",
             "--network",
             "none",
             "--user",
@@ -1138,7 +1138,7 @@ fn compose_definition(
         .display()
         .to_string()
         .replace('$', "$$");
-    let labels = json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session,"ru.mentormarketplace.sandbox-prepare.role":"managed_database"});
+    let labels = json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session,"ru.mentormarketplace.sandbox.role":"managed_database"});
     let bind = json!({"type":"bind","source":directory,"target":"/run/sandbox","read_only":true});
     let mut ch_mounts = vec![
         bind.clone(),

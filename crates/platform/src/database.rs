@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub fn database_path() -> Result<PathBuf> {
     #[cfg(debug_assertions)]
-    if let Some(directory) = std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR") {
+    if let Some(directory) = std::env::var_os("SANDBOX_TEST_DATA_DIR") {
         return Ok(PathBuf::from(directory).join("application.sqlite3"));
     }
     let home = std::env::var_os("HOME").context("Home directory is unavailable")?;
@@ -18,7 +18,7 @@ pub fn database_path() -> Result<PathBuf> {
     } else {
         PathBuf::from(home).join(".local/share")
     };
-    Ok(base.join("sandbox-prepare/application.sqlite3"))
+    Ok(base.join("sandbox/application.sqlite3"))
 }
 
 fn open(path: &Path) -> Result<Connection> {

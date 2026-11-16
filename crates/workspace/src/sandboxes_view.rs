@@ -483,7 +483,7 @@ impl SandboxesView {
         } else {
             page=page.child(div().py_4().text_sm().child("Prepare databases downloads current backups and restores missing databases. Existing database changes are kept."));
         }
-        page.child(div().text_sm().text_color(rgb(palette.text_muted)).child("Databases keep running when Sandbox Prepare closes. Stop preserves data; Delete removes only managed database data. Your project is never stopped or deleted."))
+        page.child(div().text_sm().text_color(rgb(palette.text_muted)).child("Databases keep running when Sandbox closes. Stop preserves data; Delete removes only managed database data. Your project is never stopped or deleted."))
     }
     fn processes_page(&self, palette: Palette, cx: &mut Context<Self>) -> Div {
         div()
