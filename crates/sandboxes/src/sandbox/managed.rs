@@ -363,33 +363,6 @@ impl Manager {
         self.wait_ready(instance)?;
         Ok(())
     }
-    pub(super) fn worktree_unused(&self, directory: &std::path::Path) -> Result<()> {
-        let raw = self.docker()?.capture(
-            &strings(&["ps", "-aq"]),
-            &Default::default(),
-            &self.cancel,
-            SHORT,
-        )?;
-        let root = directory.canonicalize()?;
-        for id in raw.lines().filter(|s| !s.is_empty()) {
-            let container = self.inspect("container", id)?;
-            for mount in container["Mounts"].as_array().into_iter().flatten() {
-                if mount["Type"] != "bind" {
-                    continue;
-                }
-                if let Some(source) = mount["Source"].as_str() {
-                    let path = std::path::Path::new(source)
-                        .canonicalize()
-                        .unwrap_or_else(|_| source.into());
-                    ensure!(
-                        !path.starts_with(&root) && !root.starts_with(&path),
-                        "Worktree is mounted by container {id}, including stopped containers. Keep it or detach it manually."
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
 }
 fn database_container(
     value: &Value,

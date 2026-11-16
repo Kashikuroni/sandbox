@@ -116,21 +116,6 @@ impl SandboxesView {
             copied: false,
         }
     }
-    pub fn set_manager(&mut self, manager: Option<Arc<Manager>>, cx: &mut Context<Self>) {
-        self.manager = manager;
-        self.error = None;
-        self.revision = u64::MAX;
-        self.log_revision = u64::MAX;
-        self.lines.clear();
-        self.list.reset(0);
-        self.filter = "*".into();
-        self.process_options.clear();
-        self.confirmation = None;
-        self.copied = false;
-        self.refresh_lines();
-        self.process_choices(cx);
-        cx.notify();
-    }
     pub fn configure_logs(&self, settings: &crate::settings::Settings) {
         if let Some(manager) = &self.manager {
             manager

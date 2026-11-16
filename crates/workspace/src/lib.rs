@@ -8,13 +8,8 @@ pub use sandbox_telemetry::process_log;
 use sandbox_ui::selectable_text::SelectableText;
 pub use sandbox_ui::{icons, text_input, theme};
 use std::sync::Arc;
-mod context_bar;
 mod logs_view;
-mod projects_view;
-mod source_menu;
-use sandbox_core::models::{ProjectId, SandboxId};
-use sandbox_ui::{context_picker::ContextPicker, titlebar_style as titlebar};
-use std::collections::BTreeMap;
+use sandbox_ui::titlebar_style as titlebar;
 mod sandboxes_view;
 mod settings_view;
 use crate::theme::ThemePalette as _;
@@ -45,23 +40,16 @@ enum Section {
     Backups,
     Processes,
     Sandboxes,
-    Projects,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [
-        Self::Backups,
-        Self::Processes,
-        Self::Sandboxes,
-        Self::Projects,
-    ];
+    const ALL: [Self; 3] = [Self::Backups, Self::Processes, Self::Sandboxes];
 
     fn label(self) -> &'static str {
         match self {
             Self::Backups => "Backups",
             Self::Processes => "Processes",
             Self::Sandboxes => "Sandboxes",
-            Self::Projects => "Projects",
         }
     }
 
@@ -70,21 +58,12 @@ impl Section {
             Self::Backups => Icon::Archive,
             Self::Processes => Icon::Terminal,
             Self::Sandboxes => Icon::Box,
-            Self::Projects => Icon::Settings,
         }
     }
 }
 
 struct Workspace {
     application: Arc<Runtime>,
-    project_id: ProjectId,
-    sandbox_id: Option<SandboxId>,
-    project_picker: gpui::Entity<ContextPicker>,
-    source_menu: gpui::Entity<source_menu::SourceMenu>,
-    context_bar: context_bar::ContextBar,
-    projects: gpui::Entity<projects_view::ProjectsView>,
-    backup_views: BTreeMap<ProjectId, gpui::Entity<backups_view::BackupsView>>,
-    context_error: Option<String>,
     active_section: Section,
     sidebar_open: bool,
     focus_handle: FocusHandle,
@@ -116,9 +95,6 @@ impl Workspace {
         cx.observe_window_appearance(window, |this, _, cx| {
             if this.settings.theme == ThemeMode::System {
                 this.backups.update(cx, |_, cx| cx.notify());
-                this.projects.update(cx, |_, cx| cx.notify());
-                this.project_picker.update(cx, |_, cx| cx.notify());
-                this.source_menu.update(cx, |_, cx| cx.notify());
                 this.logs.update(cx, |logs, cx| logs.remeasure(cx));
                 cx.notify();
             }
@@ -130,12 +106,6 @@ impl Workspace {
         let settings = settings_model.read(cx).value.clone();
         cx.observe(&settings_model, |this, model, cx| {
             this.settings = model.read(cx).value.clone();
-            this.projects
-                .update(cx, |view, cx| view.set_theme(this.settings.theme, cx));
-            this.project_picker
-                .update(cx, |view, cx| view.set_theme(this.settings.theme, cx));
-            this.source_menu
-                .update(cx, |view, cx| view.set_theme(this.settings.theme, cx));
             this.application.configure(&this.settings);
             let theme = this.settings.theme;
             this.logs.update(cx, |logs, cx| logs.set_theme(theme, cx));
@@ -151,6 +121,14 @@ impl Workspace {
         .detach();
         let logs = cx.new(|cx| logs_view::LogsView::new(settings.theme, cx));
         let mut projects = application.catalog.projects().expect("Opened catalog");
+        if projects.is_empty() {
+            projects.push(
+                application
+                    .catalog
+                    .create_project("Databases".into(), None, Default::default())
+                    .expect("Created the initial project"),
+            );
+        }
         let recent = application
             .catalog
             .recent_project_ids()
@@ -163,19 +141,25 @@ impl Workspace {
         let service = application
             .backups(&project.id)
             .expect("Opened backup service");
-        let rows = application
+        let record = application
             .catalog
             .sandboxes()
-            .expect("Opened sandbox catalog");
-        let record = rows
+            .expect("Opened sandbox catalog")
             .into_iter()
-            .find(|sandbox| sandbox.project_id == project.id);
-        let manager = record
-            .as_ref()
-            .and_then(|record| application.manager(&record.id).ok());
+            .find(|sandbox| sandbox.project_id == project.id)
+            .unwrap_or_else(|| {
+                application
+                    .catalog
+                    .create_sandbox(project.id.clone(), "Databases".into())
+                    .expect("Created the initial sandbox")
+            });
+        let sandbox_id = record.id.clone();
+        let manager = application
+            .manager(&sandbox_id)
+            .expect("Opened sandbox manager");
         let backups = cx.new(|cx| backups_view::BackupsView::new(service, settings.theme, cx));
         let sandbox = cx.new(|cx| {
-            sandboxes_view::SandboxesView::new(application.clone(), manager, &settings, cx)
+            sandboxes_view::SandboxesView::new(application.clone(), Some(manager), &settings, cx)
         });
         cx.subscribe(
             &sandbox,
@@ -185,25 +169,6 @@ impl Workspace {
             },
         )
         .detach();
-        let project_id = project.id.clone();
-        let sandbox_id = record.as_ref().map(|record| record.id.clone());
-        let projects = cx.new(|cx| {
-            projects_view::ProjectsView::new(
-                application.clone(),
-                project_id.clone(),
-                sandbox_id.clone(),
-                settings.theme,
-                cx,
-            )
-        });
-        let project_picker =
-            Self::new_context_picker("Project", "Search projects…", None, settings.theme, cx);
-        let source_menu = cx.new(|cx| source_menu::SourceMenu::new(settings.theme, cx));
-        cx.subscribe(&projects, |this, _, event: &projects_view::Changed, cx| {
-            this.select_context(event.project.clone(), event.sandbox.clone(), cx);
-        })
-        .detach();
-        let backup_views = BTreeMap::from([(project_id.clone(), backups.clone())]);
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |workspace, cx| {
@@ -223,26 +188,10 @@ impl Workspace {
         .detach();
 
         cx.spawn(async move |workspace, cx| {
-            let mut choices = std::time::Instant::now();
             loop {
                 gpui::Timer::after(std::time::Duration::from_millis(200)).await;
                 if workspace
                     .update(cx, |workspace, cx| {
-                        workspace.poll_context_events(cx);
-                        if choices.elapsed() > std::time::Duration::from_secs(2)
-                            && !workspace.application.is_stopping()
-                        {
-                            choices = std::time::Instant::now();
-                            workspace.refresh_choices(cx);
-                            #[cfg(debug_assertions)]
-                            if std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
-                                && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some()
-                                && let Ok("sandbox") =
-                                    std::env::var("SANDBOX_PREPARE_UI_PREVIEW_SCREEN").as_deref()
-                            {
-                                workspace.active_section = Section::Sandboxes;
-                            }
-                        }
                         if workspace.exit_wait
                             && !workspace.application.database_operation_running()
                         {
@@ -269,14 +218,6 @@ impl Workspace {
         .detach();
         let mut workspace = Self {
             application,
-            project_id,
-            sandbox_id,
-            project_picker,
-            source_menu,
-            context_bar: Default::default(),
-            projects,
-            backup_views,
-            context_error: None,
             active_section: Section::Backups,
             sidebar_open: true,
             focus_handle,
@@ -295,9 +236,6 @@ impl Workspace {
             logs_width: 420.,
             resizing_logs: None,
         };
-        workspace.configure_context_actions(cx);
-        workspace.bind_context_pickers(cx);
-        workspace.refresh_choices(cx);
         #[cfg(debug_assertions)]
         if std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
             && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some()
@@ -305,87 +243,9 @@ impl Workspace {
         {
             workspace.active_section = Section::Sandboxes;
         }
-
-        #[cfg(debug_assertions)]
-        if std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
-            && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some()
-            && let Ok(menu) = std::env::var("SANDBOX_PREPARE_UI_PREVIEW_MENU")
-        {
-            cx.defer_in(window, move |workspace, window, cx| {
-                if menu == "project" {
-                    workspace
-                        .project_picker
-                        .update(cx, |p, cx| p.open(window, cx));
-                } else {
-                    workspace.source_menu.update(cx, |p, cx| p.open(window, cx));
-                }
-            });
-        }
         workspace
     }
 
-    fn select_context(
-        &mut self,
-        project: ProjectId,
-        sandbox: Option<SandboxId>,
-        cx: &mut Context<Self>,
-    ) {
-        let result = (|| {
-            let service = self.application.backups(&project)?;
-            if let Some(handle) = self.settings_window {
-                handle
-                    .update(cx, |view, _, cx| view.switch_project(service.clone(), cx))
-                    .unwrap_or(Ok(()))?;
-            }
-            let manager = sandbox
-                .as_ref()
-                .map(|id| self.application.manager(id))
-                .transpose()?;
-            let backups = if let Some(view) = self.backup_views.get(&project) {
-                view.clone()
-            } else {
-                let view =
-                    cx.new(|cx| backups_view::BackupsView::new(service, self.settings.theme, cx));
-                self.backup_views.insert(project.clone(), view.clone());
-                view
-            };
-            backups.update(cx, |view, cx| view.set_theme(self.settings.theme, cx));
-            self.backups = backups;
-            self.sandbox
-                .update(cx, |view, cx| view.set_manager(manager, cx));
-            self.context_bar
-                .last_sandbox
-                .insert(self.project_id.clone(), self.sandbox_id.clone());
-            self.context_bar
-                .last_sandbox
-                .insert(project.clone(), sandbox.clone());
-            self.project_id = project.clone();
-            self.sandbox_id = sandbox.clone();
-            self.projects
-                .update(cx, |view, cx| view.context(project.clone(), sandbox, cx));
-            self.application.catalog.record_project_open(&project)?;
-            Ok::<_, anyhow::Error>(())
-        })();
-        self.context_error = result.err().map(|e| e.to_string());
-        self.refresh_choices(cx);
-        cx.notify();
-    }
-    fn run_current_sandbox(&mut self, cx: &mut Context<Self>) {
-        self.active_section = Section::Sandboxes;
-        if let Some(id) = &self.sandbox_id {
-            self.context_error = self
-                .application
-                .run_sandbox(id, false)
-                .err()
-                .map(|e| logging::redact(&format!("{e:#}")));
-        } else {
-            self.context_bar
-                .run_after_source
-                .insert(self.project_id.clone());
-            self.open_current_for_run(cx);
-        }
-        cx.notify();
-    }
     fn request_exit(&mut self, cx: &mut Context<Self>) {
         if self.application.database_operation_running() {
             self.exit_wait = false;
@@ -508,8 +368,8 @@ impl Workspace {
                                 move |this, event: &gpui::KeyDownEvent, _, cx| {
                                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                         this.active_section = section;
-                                this.sandbox.update(cx, |sandbox, cx| sandbox.show_processes(section == Section::Processes, cx));
-                                tracing::debug!(target:"app::ui",section=section.label(),"Section opened");
+                                        this.sandbox.update(cx, |sandbox, cx| sandbox.show_processes(section == Section::Processes, cx));
+                                        tracing::debug!(target:"app::ui",section=section.label(),"Section opened");
                                         cx.notify();
                                         cx.stop_propagation();
                                     }
@@ -532,12 +392,6 @@ impl Render for Workspace {
             self.focus_exit = false;
             self.exit_focus[0].focus(window);
         }
-        let launch_busy = self
-            .sandbox_id
-            .as_ref()
-            .and_then(|id| self.application.sandbox_status(id))
-            .is_some_and(|s| s.busy || s.shutting_down)
-            || self.application.is_stopping();
         let palette = self.settings.theme.palette(window.appearance());
         let navigation_visible = self.sidebar_open
             && (!self.logs_open || f32::from(window.viewport_size().width) >= 1000.);
@@ -622,7 +476,6 @@ impl Render for Workspace {
                         },
                     ))
                     .pr(px(8.))
-                    .child(self.render_context_bar(window))
                     .child(
                         div()
                             .id("titlebar-drag")
@@ -636,42 +489,6 @@ impl Render for Workspace {
                                     window.start_window_move();
                                 }
                             }),
-                    )
-                    .child(
-                        div()
-                            .id("run-current-sandbox")
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .focus(|d| d.border_color(rgb(palette.border_focused)))
-                            .w(px(110.))
-                            .justify_center()
-                            .when(launch_busy, |d| d.opacity(0.5))
-                            .tab_index(30)
-                            .h(px(titlebar::BUTTON_HEIGHT))
-                            .px(px(6.))
-                            .flex()
-                            .items_center()
-                            .rounded_sm()
-                            .text_size(px(12.))
-                            .font_family(titlebar::FONT_FAMILY)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(rgb(palette.element_hover)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !launch_busy {
-                                    this.run_current_sandbox(cx)
-                                }
-                            }))
-                            .on_key_down(cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if !launch_busy
-                                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                    {
-                                        this.run_current_sandbox(cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
-                            .child("Prepare DBs"),
                     )
                     .child(
                         div()
@@ -737,17 +554,7 @@ impl Render for Workspace {
                                     Section::Sandboxes | Section::Processes
                                 ),
                                 |content| content.child(self.sandbox.clone()),
-                            )
-                            .when(self.active_section == Section::Projects, |content| {
-                                content.child(self.projects.clone())
-                            })
-                            .when_some(self.context_error.clone(), |content, error| {
-                                content.child(
-                                    div().p_3().text_color(rgb(palette.error)).child(
-                                        SelectableText::new("context-error", error, palette),
-                                    ),
-                                )
-                            }),
+                            ),
                     )
                     .when(self.logs_open, |row| {
                         row.child(

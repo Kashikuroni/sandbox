@@ -11,19 +11,17 @@ ALLOWED = {
     "sandbox_ui": {"sandbox_core"},
     "sandbox_settings": {"sandbox_core", "sandbox_platform", "sandbox_telemetry"},
     "sandbox_backups": {"sandbox_core", "sandbox_platform", "sandbox_telemetry"},
-    "sandbox_projects": {"sandbox_core", "sandbox_platform", "sandbox_telemetry"},
     "sandbox_sandboxes": {
         "sandbox_core", "sandbox_platform", "sandbox_telemetry",
-        "sandbox_backups", "sandbox_projects",
+        "sandbox_backups",
     },
     "sandbox_runtime": {
         "sandbox_core", "sandbox_platform", "sandbox_telemetry", "sandbox_settings",
-        "sandbox_backups", "sandbox_projects", "sandbox_sandboxes",
+        "sandbox_backups", "sandbox_sandboxes",
     },
     "sandbox_workspace": {
         "sandbox_core", "sandbox_ui", "sandbox_settings", "sandbox_platform",
-        "sandbox_telemetry", "sandbox_backups", "sandbox_projects",
-        "sandbox_sandboxes", "sandbox_runtime",
+        "sandbox_telemetry", "sandbox_backups", "sandbox_sandboxes", "sandbox_runtime",
     },
     "sandbox-prepare": {
         "sandbox_workspace", "sandbox_runtime", "sandbox_sandboxes",

@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use sandbox_core::{
-    models::{RemovalApproval, Sandbox, Scope, WorktreeRemoval},
+    models::{Sandbox, Scope},
     operations::{Operations, RestoreLimit},
 };
 use sandbox_platform::catalog::Catalog;
@@ -56,7 +56,6 @@ pub enum Action {
     Start,
     Stop,
     Delete,
-    Remove(RemovalApproval),
 }
 pub struct Manager {
     pub store: Store,
@@ -314,7 +313,6 @@ impl Manager {
                     Action::Start => manager.start(),
                     Action::Stop => manager.stop(),
                     Action::Delete => manager.delete(),
-                    Action::Remove(approval) => manager.remove(approval),
                 }
             }))
             .unwrap_or_else(|_| {
@@ -347,7 +345,7 @@ impl Manager {
                 if s.error.is_none() {
                     s.stage = match action {
                         Action::Stop => "Stopped",
-                        Action::Delete | Action::Remove(_) => "Removed",
+                        Action::Delete => "Removed",
                         _ => "Ready",
                     }
                     .into();
@@ -1020,79 +1018,6 @@ impl Manager {
             s.active = None;
             s.running = [false; 2];
         });
-        Ok(())
-    }
-    pub fn review_removal(
-        &self,
-        cancel: &AtomicBool,
-    ) -> Result<sandbox_projects::removal::RemovalReview> {
-        let (catalog, id, project) = self
-            .store
-            .scope
-            .as_ref()
-            .context("Only a project sandbox can be removed")?;
-        let mut review = sandbox_projects::git::Git::default().review_removal(
-            catalog,
-            &catalog.project(project)?,
-            &catalog.sandbox(id)?,
-            cancel,
-        )?;
-        if review.can_delete
-            && let Some(directory) = &review.directory
-            && let Err(error) = self.worktree_unused(directory)
-        {
-            review.can_delete = false;
-            review.warning = Some(format!("{error:#}"));
-        }
-        use sha2::{Digest, Sha256};
-        let mut identity = Sha256::new();
-        identity.update(review.identity);
-        let mut saved = self.store.load()?;
-        saved.managed.clear();
-        identity.update(serde_json::to_vec(&saved)?);
-        review.identity = identity.finalize().into();
-        Ok(review)
-    }
-    fn remove(&self, approval: RemovalApproval) -> Result<()> {
-        // All known ownership/lock/dirty-state failures must happen before destroying any DB data.
-        let review = self.review_removal(&self.cancel)?;
-        ensure!(
-            review.identity == approval.identity,
-            "Sandbox changed after confirmation. Review removal again; database data has not been deleted."
-        );
-        if approval.worktree == WorktreeRemoval::Delete {
-            ensure!(
-                review.can_delete,
-                "{}",
-                review
-                    .warning
-                    .as_deref()
-                    .unwrap_or("Worktree cannot be deleted")
-            );
-            ensure!(
-                review.worktree == approval.fingerprint,
-                "Worktree changed after confirmation. Review removal again; database data has not been deleted."
-            );
-        }
-        self.stop_all()?;
-        if approval.worktree == WorktreeRemoval::Delete {
-            let (catalog, id, project) =
-                self.store.scope.as_ref().context("Sandbox is not scoped")?;
-            self.worktree_unused(&review.directory.clone().context("Worktree missing")?)?;
-            self.stage("Removing confirmed worktree…");
-            sandbox_projects::git::Git::default().remove_reviewed_worktree(
-                catalog,
-                &catalog.project(project)?,
-                &catalog.sandbox(id)?,
-                approval.fingerprint,
-                &self.cancel,
-            )?;
-        }
-        self.stage("Removing confirmed sandbox data…");
-        self.delete().with_context(|| if approval.worktree==WorktreeRemoval::Delete { "Worktree was removed, but sandbox data cleanup failed. Retry removal with Keep worktree." } else { "Sandbox cleanup failed; the working directory was kept." })?;
-        if let Some((catalog, id, _)) = &self.store.scope {
-            catalog.remove_sandbox(id)?;
-        }
         Ok(())
     }
     fn remove_instance(&self, instance: &Instance) -> Result<()> {

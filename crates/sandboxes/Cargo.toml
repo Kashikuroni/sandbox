@@ -18,4 +18,3 @@ sandbox_platform.workspace = true
 sandbox_telemetry.workspace = true
 sandbox_backups.workspace = true
 sandbox_core.workspace = true
-sandbox_projects.workspace = true
