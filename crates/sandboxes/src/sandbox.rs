@@ -6,10 +6,7 @@ use crate::{
     sandbox_store::{Instance, Store, service_file},
 };
 use anyhow::{Context, Result, ensure};
-use sandbox_core::{
-    models::{Sandbox, Scope},
-    operations::{Operations, RestoreLimit},
-};
+use sandbox_core::operations::Operations;
 use sandbox_platform::catalog::Catalog;
 use serde_json::{Value, json};
 use std::{
@@ -72,23 +69,14 @@ pub struct Manager {
     followed: Mutex<Option<String>>,
     _lock: File,
     operations: Option<Arc<Operations>>,
-    limit: Arc<RestoreLimit>,
-    scope: Scope,
 }
 impl Manager {
-    pub fn scoped(
+    pub fn open(
         catalog: Catalog,
-        sandbox: Sandbox,
         operations: Arc<Operations>,
-        limit: Arc<RestoreLimit>,
         session: String,
         memory: Arc<sandbox_telemetry::process_log::Memory>,
     ) -> Result<Arc<Self>> {
-        let scope = Scope {
-            project: Some(sandbox.project_id.clone()),
-            sandbox: Some(sandbox.id.clone()),
-            operation: None,
-        };
         let locks = catalog.root.join("sandboxes/.locks");
         fs::create_dir_all(&locks)?;
         let lock = OpenOptions::new()
@@ -96,15 +84,14 @@ impl Manager {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(locks.join(format!("{}.lock", sandbox.id)))?;
+            .open(locks.join("manager.lock"))?;
         lock.try_lock()
             .context("Sandbox is already managed by another controller")?;
-        let store = Store::scoped(catalog, sandbox)?;
+        let store = Store::open(catalog)?;
         let active = store.load()?.active;
-        let logs = Arc::new(ProcessLog::scoped(
+        let logs = Arc::new(ProcessLog::new(
             store.root.join("process-logs"),
             vec![store.password.clone(), store.root_password.clone()],
-            scope.clone(),
             memory,
         ));
         let manager = Arc::new(Self {
@@ -125,50 +112,6 @@ impl Manager {
             followed: Mutex::new(None),
             _lock: lock,
             operations: Some(operations),
-            limit,
-            scope,
-        });
-        manager.launch(Action::Refresh);
-        Ok(manager)
-    }
-    pub fn open() -> Result<Arc<Self>> {
-        Self::at(crate::database::database_path()?)
-    }
-    pub fn at(database: std::path::PathBuf) -> Result<Arc<Self>> {
-        let store = Store::open(database)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(store.root.join(".lock"))?;
-        lock.try_lock()
-            .context("Another Sandbox Prepare instance owns these databases. Close it first.")?;
-        let active = store.load()?.active;
-        let logs = Arc::new(ProcessLog::new(
-            store.root.join("process-logs"),
-            vec![store.password.clone(), store.root_password.clone()],
-        ));
-        let manager = Arc::new(Self {
-            store,
-            logs,
-            revision: AtomicU64::new(1),
-            extracted_bytes: Arc::new(AtomicU64::new(0)),
-            docker: Docker::discover(),
-            state: Mutex::new(State {
-                active,
-                ..Default::default()
-            }),
-            cancel: Arc::new(AtomicBool::new(false)),
-            session: crate::docker::nonce()?,
-            reconciled: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-            followers: Mutex::new(vec![]),
-            followed: Mutex::new(None),
-            _lock: lock,
-            operations: None,
-            limit: RestoreLimit::new(2),
-            scope: Scope::default(),
         });
         manager.launch(Action::Refresh);
         Ok(manager)
@@ -355,18 +298,15 @@ impl Manager {
         };
         if let Some(operations) = &self.operations {
             let logs = self.logs.clone();
-            if let Err(error) = operations.spawn_blocking(
-                self.scope.clone(),
-                "Sandbox operation",
-                self.cancel.clone(),
-                move |job| {
+            if let Err(error) =
+                operations.spawn_blocking("Sandbox operation", self.cancel.clone(), move |job| {
                     job.running();
                     logs.set_operation(Some(job.id.clone()));
                     let result = work();
                     logs.set_operation(None);
                     result
-                },
-            ) {
+                })
+            {
                 self.change(|state| {
                     state.busy = false;
                     state.error = Some(error.to_string());
@@ -545,8 +485,6 @@ impl Manager {
     fn restore(&self) -> Result<()> {
         self.stage("Checking local backups…");
         let lease = self.store.cache()?.lease()?;
-        self.stage("Waiting for a restore slot…");
-        let _permit = self.limit.acquire(&self.cancel)?;
         self.docker()?.check()?;
         self.pull()?;
         let mut saved = self.store.load()?;
@@ -1200,11 +1138,7 @@ fn compose_definition(
         .display()
         .to_string()
         .replace('$', "$$");
-    let mut labels = json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session,"ru.mentormarketplace.sandbox-prepare.role":"managed_database"});
-    if let Some((_, sandbox, project)) = &store.scope {
-        labels["ru.mentormarketplace.sandbox-prepare.sandbox"] = json!(sandbox.as_str());
-        labels["ru.mentormarketplace.sandbox-prepare.project"] = json!(project.as_str());
-    }
+    let labels = json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session,"ru.mentormarketplace.sandbox-prepare.role":"managed_database"});
     let bind = json!({"type":"bind","source":directory,"target":"/run/sandbox","read_only":true});
     let mut ch_mounts = vec![
         bind.clone(),

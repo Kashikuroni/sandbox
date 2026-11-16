@@ -1,13 +1,22 @@
 use super::*;
 use crate::backup_cache::Cache;
 use crate::{archive_check, backup_cache::Record, sandbox_store::valid_id};
-use rusqlite::{Connection, params};
+use sandbox_core::operations::Operations;
+use sandbox_platform::catalog::Catalog;
 use std::process::Stdio;
 
 fn fixture() -> Result<(Arc<Manager>, std::path::PathBuf)> {
     let root = std::env::temp_dir().join(format!("sandbox-db-test-{}", crate::docker::nonce()?));
     fs::create_dir_all(&root)?;
-    let manager = Manager::at(root.join("application.sqlite3"))?;
+    // The executor outlives the manager; dropping it would strand registered operations.
+    let executor = Box::leak(Box::new(tokio::runtime::Runtime::new()?));
+    let catalog = Catalog::open(root.join("application.sqlite3"))?;
+    let manager = Manager::open(
+        catalog,
+        Operations::new(executor.handle().clone()),
+        crate::docker::nonce()?,
+        Arc::new(Default::default()),
+    )?;
     let started = Instant::now();
     while manager.snapshot().busy {
         ensure!(
@@ -35,7 +44,7 @@ fn instance(manager: &Manager) -> Result<Instance> {
 #[test]
 fn compose_is_pinned_separated_labelled_and_contains_no_credentials() -> Result<()> {
     let root = std::env::temp_dir().join(format!("sandbox-compose-{}", crate::docker::nonce()?));
-    let store = Store::open(root.join("application.sqlite3"))?;
+    let store = Store::open(Catalog::open(root.join("application.sqlite3"))?)?;
     let id = crate::docker::nonce()?;
     let instance = Instance {
         id: id.clone(),
@@ -94,7 +103,7 @@ fn compose_is_pinned_separated_labelled_and_contains_no_credentials() -> Result<
         "18123"
     );
     assert_eq!(document["networks"]["default"]["name"], "stable-network");
-    let reopened = Store::open(root.join("application.sqlite3"))?;
+    let reopened = Store::open(Catalog::open(root.join("application.sqlite3"))?)?;
     assert_eq!(reopened.password, store.password);
     fs::remove_dir_all(root)?;
     Ok(())
@@ -212,14 +221,10 @@ fn prepare_backups(manager: &Manager, source: &Instance, root: &std::path::Path)
         origin: crate::backup_cache::Origin::new(&crate::backups::StorageConfig::default()),
         records: records.try_into().unwrap(),
     };
-    let db = Connection::open(&manager.store.database)?;
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS backup_pair(id INTEGER PRIMARY KEY,manifest TEXT NOT NULL);",
-    )?;
-    db.execute(
-        "INSERT OR REPLACE INTO backup_pair VALUES(1,?1)",
-        params![serde_json::to_string(&pair)?],
-    )?;
+    manager
+        .store
+        .catalog
+        .save_backup_manifest(&serde_json::to_string(&pair)?)?;
     manager.stop_followers();
     manager.remove_instance(source)?;
     Ok(())
@@ -324,14 +329,15 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
         restored.ports, ports,
         "Restoring new data must preserve client endpoints"
     );
-    let lease = Cache::for_database(manager.store.database.clone())?.lease()?;
-    assert_eq!(lease.pair.generation, generation);
-    assert!(
-        Cache::for_database(manager.store.database.clone())?
-            .lease()
-            .is_err()
+    let first = Cache::for_database(manager.store.database.clone())?.lease()?;
+    assert_eq!(first.pair.generation, generation);
+    let second = Cache::for_database(manager.store.database.clone())?.lease()?;
+    assert_eq!(
+        second.pair.generation, generation,
+        "Readers share the verified archive pair"
     );
-    drop(lease);
+    drop(first);
+    drop(second);
     // A corrupt ClickHouse archive must not replace or delete the active databases.
     let ch_path = directory.join(FILES[0]);
     let mut corrupt = fs::read(&ch_path)?;
@@ -363,7 +369,7 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
                         "{{.State.Running}}",
                         &manager.store.container(&restored, role)
                     ]),
-                    SHORT
+                    SHORT,
                 )?
                 .trim(),
             "true"
@@ -382,377 +388,5 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
         "Unused stable network must be cleaned too"
     );
 
-    Ok(())
-}
-
-#[test]
-#[ignore = "Restores two scoped sandboxes concurrently from disposable physical backups"]
-fn two_sandboxes_share_archives_keep_databases_isolated_and_never_launch_projects() -> Result<()> {
-    use sandbox_core::models::{
-        ComposeLaunchSpec, DatabaseBinding, DatabaseId, DatabaseNames, DatabaseParameter,
-        SourceMode, SourceSelection,
-    };
-    let (fixture, root) = fixture()?;
-    let source = instance(&fixture)?;
-    let _fixture_cleanup = Cleanup {
-        manager: fixture.clone(),
-        instances: vec![source.clone()],
-        root: root.clone(),
-    };
-    prepare_backups(&fixture, &source, &root)?;
-    let catalog = Catalog::open(root.join("application.sqlite3"))?;
-    let project = catalog.projects()?.remove(0);
-    let executor = tokio::runtime::Runtime::new()?;
-    let operations = Operations::new(executor.handle().clone());
-    let limit = RestoreLimit::new(2);
-    let memory = Arc::new(sandbox_telemetry::process_log::Memory::default());
-    let session = crate::docker::nonce()?;
-    let directory = root.join("fixture-project");
-    fs::create_dir_all(&directory)?;
-    fs::write(
-        directory.join("compose.json"),
-        serde_json::to_vec(
-            &json!({"services":{"api":{"image":MYSQL_IMAGE,"entrypoint":["/bin/bash","-c"],"command":["echo project-started; exec sleep 600"],"environment":{"DB_HOST":"production","CLICKHOUSE_URL":"http://production/fixture"},"healthcheck":{"test":["CMD-SHELL","test $${DB_HOST} = db && test $${DB_NAME} = fixture && test $${DB_USER} = sandbox && test $${CLICKHOUSE_HOST} = clickhouse && test $${#DB_PASSWORD} -gt 0"],"interval":"1s","timeout":"3s","retries":30},"depends_on":{"db":{"condition":"service_healthy"}},"volumes":["app-data:/app-data"]},"db":{"image":MYSQL_IMAGE}},"volumes":{"app-data":{}}}),
-        )?,
-    )?;
-    let mut managers = vec![];
-    let mut cleanup = vec![];
-    for index in 0..2 {
-        let working = root.join(format!("project-{index}"));
-        fs::create_dir_all(&working)?;
-        fs::write(working.join(".env"), "LOCAL=untouched")?;
-        // Legacy profile points at a missing Compose file: DB preparation must not read it.
-        let mut sandbox =
-            catalog.create_sandbox(project.id.clone(), format!("Parallel {index}"))?;
-        sandbox.source = Some(SourceSelection {
-            directory: working,
-            mode: SourceMode::CurrentCheckout,
-            owned: false,
-            revision: "fixture".into(),
-        });
-        let mut spec = ComposeLaunchSpec {
-            files: vec!["compose.json".into()],
-            services: vec!["api".into()],
-            automatic_connections: Some(DatabaseNames {
-                mysql: "fixture".into(),
-                clickhouse: "fixture".into(),
-            }),
-            ..Default::default()
-        };
-        spec.databases.insert(
-            "db".into(),
-            DatabaseId::try_from("mysql".to_owned()).unwrap(),
-        );
-        spec.bindings.push(DatabaseBinding {
-            service: "api".into(),
-            variable: "DB_HOST".into(),
-            database: DatabaseId::try_from("mysql".to_owned()).unwrap(),
-            parameter: DatabaseParameter::Host,
-            database_name: String::new(),
-        });
-        sandbox.compose = Some(spec);
-        catalog.save_sandbox(&sandbox)?;
-        let manager = Manager::scoped(
-            catalog.clone(),
-            sandbox,
-            operations.clone(),
-            limit.clone(),
-            session.clone(),
-            memory.clone(),
-        )?;
-        wait(&manager, Duration::from_secs(60))?;
-        cleanup.push(Cleanup {
-            manager: manager.clone(),
-            instances: vec![],
-            root: root.join(format!("unused-cleanup-{index}")),
-        });
-        managers.push(manager);
-    }
-    for manager in &managers {
-        manager.launch(Action::Create);
-    }
-    for manager in &managers {
-        wait(manager, Duration::from_secs(600))?;
-    }
-    let first = managers[0]
-        .snapshot()
-        .active
-        .context("First sandbox did not restore")?;
-    let second = managers[1]
-        .snapshot()
-        .active
-        .context("Second sandbox did not restore")?;
-    assert_ne!(first.ports, second.ports);
-    assert_ne!(managers[0].store.password, managers[1].store.password);
-    managers[0].sql(&first, true, "INSERT INTO fixture.numbers VALUES (99);")?;
-    assert_eq!(
-        managers[0]
-            .sql(&first, true, "SELECT COUNT(*) FROM fixture.numbers")?
-            .trim(),
-        "4"
-    );
-    assert_eq!(
-        managers[1]
-            .sql(&second, true, "SELECT COUNT(*) FROM fixture.numbers")?
-            .trim(),
-        "3"
-    );
-    let docker = Docker::discover();
-    let ids = strings(&[
-        "inspect",
-        "--format",
-        "{{.Id}}",
-        &managers[0].store.container(&first, "mysql"),
-        &managers[0].store.container(&first, "clickhouse"),
-    ]);
-    let before = docker.output(&ids, SHORT)?;
-    managers[0].stop()?;
-    managers[0].start()?;
-    assert_eq!(
-        docker.output(&ids, SHORT)?,
-        before,
-        "Ordinary restart must reuse DB containers"
-    );
-    assert_eq!(managers[0].snapshot().active.unwrap().ports, first.ports);
-    for (manager, instance) in managers.iter().zip([&first, &second]) {
-        assert_eq!(
-            manager
-                .sql(instance, false, "SELECT sum(id) FROM fixture.numbers")?
-                .trim(),
-            "6"
-        );
-        let names = docker.output(&strings(&["ps", "-a", "--format", "{{.Names}}"]), SHORT)?;
-        assert!(
-            !names
-                .lines()
-                .any(|n| n == format!("{}-app-api", instance.project)),
-            "Legacy launch spec must never launch the project"
-        );
-    }
-    for manager in &managers {
-        let (catalog, id, _) = manager.store.scope.as_ref().unwrap();
-        let directory = catalog.sandbox(id)?.source.unwrap().directory;
-        assert_eq!(
-            fs::read_to_string(directory.join(".env"))?,
-            "LOCAL=untouched"
-        );
-        assert!(!directory.join("compose.json").exists());
-    }
-    operations.stop();
-    executor.block_on(operations.join());
-    for (manager, instance) in managers.iter().zip([&first, &second]) {
-        manager.shutdown_blocking()?;
-        for role in ["mysql", "clickhouse"] {
-            assert_eq!(
-                docker
-                    .output(
-                        &strings(&[
-                            "inspect",
-                            "--format",
-                            "{{.State.Running}}",
-                            &manager.store.container(instance, role)
-                        ]),
-                        SHORT
-                    )?
-                    .trim(),
-                "true"
-            );
-        }
-    }
-    drop(cleanup);
-    Ok(())
-}
-
-fn wait(manager: &Manager, timeout: Duration) -> Result<()> {
-    let started = Instant::now();
-    while manager.snapshot().busy {
-        ensure!(
-            started.elapsed() < timeout,
-            "Sandbox timed out: {}",
-            manager.snapshot().stage
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-    ensure!(
-        manager.snapshot().error.is_none(),
-        "Sandbox failed: {}",
-        manager.snapshot().error.unwrap_or_default()
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "Creates physical legacy DBs and a mixed application fixture; validates v4 adoption without mutation"]
-fn v4_migration_adopts_legacy_databases_and_preserves_application_resources() -> Result<()> {
-    let (fixture, root) = fixture()?;
-    let source = instance(&fixture)?;
-    let _cleanup = Cleanup {
-        manager: fixture.clone(),
-        instances: vec![source.clone()],
-        root: root.clone(),
-    };
-    prepare_backups(&fixture, &source, &root)?;
-    // Backup fixture builder removes its source volumes; restore an active legacy pair first.
-    fixture.restore()?;
-    let source = fixture
-        .snapshot()
-        .active
-        .context("Legacy databases missing")?;
-    fixture.write_config(&source, None)?;
-    // Simulate older DB containers without the newly introduced role label.
-    let mut document: Value = serde_json::from_slice(&fs::read(fixture.store.compose(&source)?)?)?;
-    for role in ["mysql", "clickhouse"] {
-        document["services"][role]["labels"]
-            .as_object_mut()
-            .unwrap()
-            .remove("ru.mentormarketplace.sandbox-prepare.role");
-    }
-    service_file(
-        &fixture.store.directory(&source)?,
-        "compose.json",
-        &serde_json::to_string(&document)?,
-    )?;
-    fixture.compose(
-        &source,
-        &[
-            "up",
-            "-d",
-            "--force-recreate",
-            "--no-build",
-            "--pull",
-            "never",
-            "mysql",
-            "clickhouse",
-        ],
-    )?;
-    fixture.wait_ready(&source)?;
-    fixture.store.save(&crate::sandbox_store::Saved {
-        active: Some(source.clone()),
-        ..Default::default()
-    })?;
-    let docker = Docker::discover();
-    let app = format!("{}-app-api", source.project);
-    let volume = format!("{}-application-data", source.project);
-    let network = format!("{}_default", source.project);
-    struct ApplicationCleanup(Docker, String, String, String);
-    impl Drop for ApplicationCleanup {
-        fn drop(&mut self) {
-            let _ = self.0.output(&strings(&["rm", "-f", &self.1]), SHORT);
-            let _ = self.0.output(&strings(&["volume", "rm", &self.2]), SHORT);
-            let _ = self.0.output(&strings(&["network", "rm", &self.3]), SHORT);
-        }
-    }
-    let _app_cleanup =
-        ApplicationCleanup(docker.clone(), app.clone(), volume.clone(), network.clone());
-    docker.output(
-        &strings(&[
-            "run",
-            "-d",
-            "--name",
-            &app,
-            "--network",
-            &network,
-            "--mount",
-            &format!("type=volume,source={volume},target=/application-data"),
-            "--label",
-            &format!("{OWNER_LABEL}={}", fixture.store.owner),
-            "--label",
-            &format!("{INSTANCE_LABEL}={}", source.id),
-            "--label",
-            "ru.mentormarketplace.sandbox-prepare.role=application",
-            "--entrypoint",
-            "sleep",
-            MYSQL_IMAGE,
-            "600",
-        ]),
-        SHORT,
-    )?;
-    let names = strings(&[
-        "inspect",
-        "--format",
-        "{{.Id}}",
-        &fixture.store.container(&source, "mysql"),
-        &fixture.store.container(&source, "clickhouse"),
-        &app,
-    ]);
-    let before = docker.output(&names, SHORT)?;
-    let catalog = Catalog::open(fixture.store.database.clone())?;
-    let mut sandbox = catalog.sandboxes()?.remove(0);
-    sandbox.compose = Some(Default::default());
-    catalog.save_sandbox(&sandbox)?;
-    document["services"]["api"] =
-        json!({"image":MYSQL_IMAGE,"environment":{"LEGACY_SECRET":"fixture-only"}});
-    service_file(
-        &fixture.store.directory(&source)?,
-        "compose.json",
-        &serde_json::to_string(&document)?,
-    )?;
-    catalog.save_generation_plan(&sandbox.id, &source.id, &document)?;
-    drop(catalog);
-    let db = Connection::open(&fixture.store.database)?;
-    db.execute_batch(
-        "DROP TABLE legacy_launch_archive; DROP TABLE manual_settings; PRAGMA user_version=4;",
-    )?;
-    drop(db);
-    let catalog = Catalog::open(fixture.store.database.clone())?;
-    let imported = catalog.sandbox(&sandbox.id)?;
-    assert!(imported.compose.is_none());
-    assert_eq!(imported.password, fixture.store.password);
-    let executor = tokio::runtime::Runtime::new()?;
-    let operations = Operations::new(executor.handle().clone());
-    let manager = Manager::scoped(
-        catalog,
-        imported,
-        operations.clone(),
-        RestoreLimit::new(1),
-        crate::docker::nonce()?,
-        Arc::new(Default::default()),
-    )?;
-    wait(&manager, Duration::from_secs(60))?;
-    assert_eq!(
-        docker.output(&names, SHORT)?,
-        before,
-        "Migration must not recreate existing containers"
-    );
-    assert_eq!(
-        manager
-            .sql(&source, true, "SELECT SUM(id) FROM fixture.numbers")?
-            .trim(),
-        "6"
-    );
-    assert_eq!(
-        manager
-            .sql(&source, false, "SELECT sum(id) FROM fixture.numbers")?
-            .trim(),
-        "6"
-    );
-    manager.stop()?;
-    manager.start()?;
-    assert_eq!(
-        docker.output(&names, SHORT)?,
-        before,
-        "Addressed start must not execute legacy mixed Compose"
-    );
-    manager.delete()?;
-    assert_eq!(
-        docker
-            .output(
-                &strings(&["inspect", "--format", "{{.State.Running}}", &app]),
-                SHORT
-            )?
-            .trim(),
-        "true"
-    );
-    docker.output(
-        &strings(&["volume", "inspect", "--format", "{{.Name}}", &volume]),
-        SHORT,
-    )?;
-    docker.output(
-        &strings(&["network", "inspect", "--format", "{{.Name}}", &network]),
-        SHORT,
-    )?;
-    operations.stop();
-    executor.block_on(operations.join());
-    manager.shutdown_blocking()?;
     Ok(())
 }

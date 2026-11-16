@@ -16,7 +16,6 @@ pub struct Settings {
     pub theme: ThemeMode,
     pub current_log_limit: usize,
     pub logging: LogSettings,
-    pub max_parallel_restores: usize,
 }
 
 impl Default for Settings {
@@ -25,7 +24,6 @@ impl Default for Settings {
             theme: ThemeMode::default(),
             current_log_limit: 2000,
             logging: LogSettings::default(),
-            max_parallel_restores: 2,
         }
     }
 }
@@ -44,10 +42,6 @@ impl Settings {
             self.current_log_limit > 0,
             "Current log records must be greater than zero"
         );
-        anyhow::ensure!(
-            self.max_parallel_restores > 0,
-            "Concurrent restores must be greater than zero"
-        );
         self.logging.validate()
     }
 
@@ -56,6 +50,7 @@ impl Settings {
             serde_json::from_str(contents).context("Invalid settings JSON")?;
         if let Some(object) = json.as_object_mut() {
             object.remove("download_directory");
+            object.remove("max_parallel_restores");
         }
         let settings: Self = serde_json::from_value(json).context("Invalid settings JSON")?;
         settings.validate()?;
@@ -86,6 +81,7 @@ impl Settings {
                             toml::from_str(&contents).context("Invalid legacy settings")?;
                         if let Some(table) = legacy.as_table_mut() {
                             table.remove("download_directory");
+                            table.remove("max_parallel_restores");
                         }
                         let settings: Self =
                             legacy.try_into().context("Invalid legacy settings")?;
@@ -233,7 +229,6 @@ mod tests {
                 retention_days: 2,
                 check_interval_hours: 12,
             },
-            max_parallel_restores: 2,
         };
         settings.save_to(&path)?;
         assert_eq!(Settings::load_from(&path)?, settings);

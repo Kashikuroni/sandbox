@@ -16,21 +16,14 @@ enum Section {
     Appearance,
     Storage,
     Logging,
-    Sandboxes,
 }
 impl Section {
-    const ALL: [Self; 4] = [
-        Self::Appearance,
-        Self::Storage,
-        Self::Logging,
-        Self::Sandboxes,
-    ];
+    const ALL: [Self; 3] = [Self::Appearance, Self::Storage, Self::Logging];
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
             Self::Storage => "Storage",
             Self::Logging => "Logging",
-            Self::Sandboxes => "Sandboxes",
         }
     }
 }
@@ -61,8 +54,8 @@ pub struct SettingsWindow {
     modal: Option<Confirmation>,
     modal_focus: [FocusHandle; 2],
     busy: bool,
-    log_save_tasks: [Option<gpui::Task<()>>; 5],
-    log_errors: [Option<String>; 5],
+    log_save_tasks: [Option<gpui::Task<()>>; 4],
+    log_errors: [Option<String>; 4],
 }
 impl SettingsWindow {
     pub fn new(
@@ -75,7 +68,7 @@ impl SettingsWindow {
         let theme = settings.theme;
         let search = cx.new(|cx| TextInput::search(theme, cx));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        let config = backups.project().storage;
+        let config = backups.storage();
         let message = None;
         let saved_storage = [
             config.endpoint,
@@ -443,14 +436,6 @@ impl SettingsWindow {
             }
         }
         if storage_visible {
-            rows.insert(
-                0,
-                div()
-                    .pb_3()
-                    .text_sm()
-                    .text_color(rgb(palette.text_muted))
-                    .child(format!("Project: {}", self.backups.project().name)),
-            );
             rows.push(div().flex().justify_end().py_4().child(button(
                 "save-storage",
                 "Save connection",
@@ -476,24 +461,11 @@ impl SettingsWindow {
                 "Check every (hours)",
                 "Check retention at this interval and on startup when a check is due.",
             ),
-            (
-                "Concurrent restores",
-                "Maximum heavy restorations running together. Other work remains available.",
-            ),
         ]
         .into_iter()
         .enumerate()
         {
-            if self.matches(
-                title,
-                description,
-                if index == 4 {
-                    Section::Sandboxes
-                } else {
-                    Section::Logging
-                },
-                cx,
-            ) {
+            if self.matches(title, description, Section::Logging, cx) {
                 rows.push(
                     setting_row(title, description, palette).child(
                         div()
@@ -751,20 +723,18 @@ fn logging_edit(current: &Settings, index: usize, value: &str) -> anyhow::Result
         1 => settings.logging.max_file_mib = value.parse().map_err(|_| invalid())?,
         2 => settings.logging.retention_days = value.parse().map_err(|_| invalid())?,
         3 => settings.logging.check_interval_hours = value.parse().map_err(|_| invalid())?,
-        4 => settings.max_parallel_restores = value.parse().map_err(|_| invalid())?,
         _ => anyhow::bail!("Unknown logging field"),
     }
     settings.validate()?;
     Ok(settings)
 }
 
-fn log_values(settings: &Settings) -> [String; 5] {
+fn log_values(settings: &Settings) -> [String; 4] {
     [
         settings.current_log_limit.to_string(),
         settings.logging.max_file_mib.to_string(),
         settings.logging.retention_days.to_string(),
         settings.logging.check_interval_hours.to_string(),
-        settings.max_parallel_restores.to_string(),
     ]
 }
 fn setting_row(title: &'static str, description: &'static str, palette: Palette) -> Div {

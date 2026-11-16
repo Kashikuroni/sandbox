@@ -4,8 +4,6 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use sandbox_core::models::ProjectId;
-use sandbox_platform::catalog::Catalog;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -102,34 +100,18 @@ impl Snapshot {
 pub struct Cache {
     root: PathBuf,
     database: PathBuf,
-    scope: Option<(Catalog, ProjectId)>,
 }
 impl Cache {
     pub fn directory(&self, generation: &str) -> Result<PathBuf> {
         ensure!(owned_name(generation, "pair-"), "Invalid backup generation");
         Ok(self.root.join(generation))
     }
-    pub fn application() -> Result<Self> {
-        Self::for_database(crate::database::database_path()?)
-    }
     pub fn for_database(database: PathBuf) -> Result<Self> {
         let root = database
             .parent()
             .context("Application directory is missing")?
             .join("backups");
-        Ok(Self {
-            root,
-            database,
-            scope: None,
-        })
-    }
-    pub fn for_project(catalog: Catalog, id: ProjectId) -> Result<Self> {
-        let root = catalog.project(&id)?.backup_root;
-        Ok(Self {
-            root,
-            database: catalog.database.clone(),
-            scope: Some((catalog, id)),
-        })
+        Ok(Self { root, database })
     }
     fn connection(&self) -> Result<Connection> {
         let db = Connection::open(&self.database)?;
@@ -162,15 +144,12 @@ impl Cache {
         Ok(file)
     }
     fn read_pair(&self) -> Result<Option<Pair>> {
-        let json: Option<String> = if let Some((catalog, id)) = &self.scope {
-            catalog.backup_manifest(id)?
-        } else {
-            self.connection()?
-                .query_row("SELECT manifest FROM backup_pair WHERE id=1", [], |row| {
-                    row.get(0)
-                })
-                .optional()?
-        };
+        let json: Option<String> = self
+            .connection()?
+            .query_row("SELECT manifest FROM backup_pair WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
         let pair: Option<Pair> = json
             .map(|json| serde_json::from_str(&json))
             .transpose()
@@ -184,14 +163,11 @@ impl Cache {
         Ok(pair)
     }
     fn store_pair(&self, pair: &Pair) -> Result<()> {
-        if let Some((catalog, id)) = &self.scope {
-            return catalog.save_backup_manifest(id, &serde_json::to_string(pair)?);
-        }
         self.connection()?.execute("INSERT INTO backup_pair(id,manifest) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest", params![serde_json::to_string(pair)?])?;
         Ok(())
     }
     pub fn load(&self) -> Result<Snapshot> {
-        let _lock = self.named_lock(".lock", self.scope.is_some())?;
+        let _lock = self.named_lock(".lock", true)?;
         let mut pair = self.read_pair()?;
         let mut valid = [false; 2];
         let mut migrated = false;
@@ -215,13 +191,12 @@ impl Cache {
                 self.store_pair(pair)?;
             }
         }
-        let warnings = if self.scope.is_none() {
-            self.cleanup(pair.as_ref().map(|pair| pair.generation.as_str()))
-        } else {
+        let warnings = {
             drop(_lock);
-            if let (Ok(_writer), Ok(_archive)) =
-                (self.named_lock(".update.lock", false), self.lock())
-            {
+            if let (Ok(_writer), Ok(_archive)) = (
+                self.named_lock(".update.lock", false),
+                self.named_lock(".lock", false),
+            ) {
                 let current = self.read_pair()?;
                 self.cleanup(current.as_ref().map(|pair| pair.generation.as_str()))
             } else {
@@ -235,7 +210,7 @@ impl Cache {
         })
     }
     pub fn lease(&self) -> Result<BackupLease> {
-        let lock = self.named_lock(".lock", self.scope.is_some())?;
+        let lock = self.named_lock(".lock", true)?;
         let pair = self.read_pair()?.context("Download both backups first")?;
         let directory = self.root.join(&pair.generation);
         ensure!(
@@ -284,11 +259,7 @@ impl Cache {
         warnings
     }
     fn begin(&self) -> Result<Pending> {
-        let lock = if self.scope.is_some() {
-            self.named_lock(".update.lock", false)?
-        } else {
-            self.lock()?
-        };
+        let lock = self.named_lock(".update.lock", false)?;
         self.read_pair()?; // A corrupt pointer must never trigger destructive cleanup.
         let id = format!(
             "{}-{}-{}",
@@ -332,11 +303,7 @@ struct Pending {
 impl Pending {
     #[cfg(test)]
     fn commit(mut self, pair: Pair) -> Result<Snapshot> {
-        let _publication = if self.cache.scope.is_some() {
-            Some(self.cache.lock()?)
-        } else {
-            None
-        };
+        let _publication = Some(self.cache.named_lock(".lock", false)?);
         self.publish(pair)
     }
     fn publish(&mut self, pair: Pair) -> Result<Snapshot> {
@@ -551,27 +518,23 @@ pub async fn update(
             origin: Origin::new(&config),
             records: records.map(|record| record.expect("Both backup workers succeeded")),
         };
-        let publication = if pending.cache.scope.is_some() {
-            progress(Progress::WaitingForReaders);
-            loop {
-                ensure!(!control.cancelled(), "Cancelled");
-                match pending.cache.lock() {
-                    Ok(lock) => break Some(lock),
-                    Err(error) => {
-                        if !error.chain().any(|error| {
-                            matches!(
-                                error.downcast_ref::<std::fs::TryLockError>(),
-                                Some(std::fs::TryLockError::WouldBlock)
-                            )
-                        }) {
-                            return Err(error);
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        progress(Progress::WaitingForReaders);
+        let publication = loop {
+            ensure!(!control.cancelled(), "Cancelled");
+            match pending.cache.named_lock(".lock", false) {
+                Ok(lock) => break Some(lock),
+                Err(error) => {
+                    if !error.chain().any(|error| {
+                        matches!(
+                            error.downcast_ref::<std::fs::TryLockError>(),
+                            Some(std::fs::TryLockError::WouldBlock)
+                        )
+                    }) {
+                        return Err(error);
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
-        } else {
-            None
         };
         control.begin_publish()?;
         progress(Progress::Publishing);
@@ -670,7 +633,6 @@ mod tests {
         Cache {
             root: directory.join("backups"),
             database: directory.join("application.sqlite3"),
-            scope: None,
         }
     }
     fn install(cache: &Cache, config: &StorageConfig) -> Result<Snapshot> {
@@ -835,8 +797,16 @@ mod tests {
         let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
         let lease = cache.lease()?;
         assert_eq!(lease.pair.generation, pair.generation);
-        assert!(cache.begin().is_err());
-        assert!(cache.load().is_err());
+        let pending = cache.begin()?;
+        assert!(
+            cache.lock().is_err(),
+            "publication must wait for the pinned reader"
+        );
+        assert!(
+            !cache.load()?.missing(),
+            "readers keep working during an update"
+        );
+        drop(pending);
         drop(lease);
         let path = cache.root.join(pair.generation).join(FILES[0]);
         fs::write(&path, b"changed")?;
@@ -845,11 +815,9 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn project_readers_share_archives_and_block_only_publication_and_cleanup() -> Result<()> {
+    fn readers_share_archives_and_block_only_publication_and_cleanup() -> Result<()> {
         let legacy = cache("shared-readers");
-        let catalog = Catalog::open(legacy.database.clone())?;
-        let project = catalog.projects()?.remove(0);
-        let cache = Cache::for_project(catalog, project.id)?;
+        let cache = legacy;
         let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
         let first = cache.lease()?;
         let second = cache.lease()?;
@@ -873,7 +841,7 @@ mod tests {
         let old = install(&cache, &StorageConfig::default())?.pair.unwrap();
         {
             let _pending = cache.begin()?;
-            assert!(cache.load().is_err());
+            assert!(!cache.load()?.missing());
         }
         cache
             .connection()?

@@ -72,7 +72,7 @@ impl BackupsView {
                         let revision = view.service.revision.load(Ordering::Acquire);
                         if revision != view.revision && !view.busy() {
                             view.revision = revision;
-                            view.config = view.service.project().storage;
+                            view.config = view.service.storage();
                             view.check(cx);
                         }
                         if pending.is_empty() {
@@ -93,7 +93,7 @@ impl BackupsView {
         let cache = service.cache.clone();
         let local_error = None;
         let mut view = Self {
-            config: service.project().storage,
+            config: service.storage(),
             revision: service.revision.load(Ordering::Acquire),
             service,
             theme,

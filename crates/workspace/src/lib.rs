@@ -120,43 +120,8 @@ impl Workspace {
         })
         .detach();
         let logs = cx.new(|cx| logs_view::LogsView::new(settings.theme, cx));
-        let mut projects = application.catalog.projects().expect("Opened catalog");
-        if projects.is_empty() {
-            projects.push(
-                application
-                    .catalog
-                    .create_project("Databases".into(), None, Default::default())
-                    .expect("Created the initial project"),
-            );
-        }
-        let recent = application
-            .catalog
-            .recent_project_ids()
-            .expect("Opened project history");
-        let index = recent
-            .iter()
-            .find_map(|id| projects.iter().position(|p| &p.id == id))
-            .unwrap_or(0);
-        let project = projects.remove(index);
-        let service = application
-            .backups(&project.id)
-            .expect("Opened backup service");
-        let record = application
-            .catalog
-            .sandboxes()
-            .expect("Opened sandbox catalog")
-            .into_iter()
-            .find(|sandbox| sandbox.project_id == project.id)
-            .unwrap_or_else(|| {
-                application
-                    .catalog
-                    .create_sandbox(project.id.clone(), "Databases".into())
-                    .expect("Created the initial sandbox")
-            });
-        let sandbox_id = record.id.clone();
-        let manager = application
-            .manager(&sandbox_id)
-            .expect("Opened sandbox manager");
+        let service = application.backups();
+        let manager = application.manager();
         let backups = cx.new(|cx| backups_view::BackupsView::new(service, settings.theme, cx));
         let sandbox = cx.new(|cx| {
             sandboxes_view::SandboxesView::new(application.clone(), Some(manager), &settings, cx)

@@ -1,15 +1,13 @@
 //! Application-owned jobs. Cancellation never detaches a blocking worker.
-use crate::models::{OperationId, Scope};
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeMap,
     future::Future,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 use tracing::Instrument;
@@ -23,10 +21,43 @@ pub enum Status {
     Cancelled,
     Failed(String),
 }
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct OperationId(String);
+impl TryFrom<String> for OperationId {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err("Invalid OperationId".to_string());
+        }
+        Ok(Self(value))
+    }
+}
+impl From<OperationId> for String {
+    fn from(value: OperationId) -> Self {
+        value.0
+    }
+}
+impl OperationId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Display for OperationId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 pub struct Operation {
     pub id: OperationId,
-    pub scope: Scope,
     pub name: String,
     pub flag: Arc<AtomicBool>,
     cancel: watch::Sender<bool>,
@@ -34,7 +65,7 @@ pub struct Operation {
 }
 impl Operation {
     fn span(&self) -> tracing::Span {
-        tracing::info_span!("operation", project_id=self.scope.project.as_ref().map(|v|v.as_str()).unwrap_or(""),sandbox_id=self.scope.sandbox.as_ref().map(|v|v.as_str()).unwrap_or(""),operation_id=%self.id)
+        tracing::info_span!("operation", operation_id=%self.id)
     }
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
@@ -77,7 +108,7 @@ impl Operations {
             workers: Mutex::new(vec![]),
         })
     }
-    fn register(&self, scope: Scope, name: &str, flag: Arc<AtomicBool>) -> Result<Arc<Operation>> {
+    fn register(&self, name: &str, flag: Arc<AtomicBool>) -> Result<Arc<Operation>> {
         ensure!(
             !self.stopping.load(Ordering::Acquire),
             "Application is shutting down"
@@ -89,25 +120,22 @@ impl Operations {
         let id =
             OperationId::try_from(format!("{nanos:x}-{sequence:x}")).map_err(anyhow::Error::msg)?;
         let (cancel, _) = watch::channel(false);
-        let mut scope = scope;
-        scope.operation = Some(id.clone());
         Ok(Arc::new(Operation {
             id,
-            scope,
             name: name.into(),
             flag,
             cancel,
             status: Mutex::new(Status::Queued),
         }))
     }
-    pub fn spawn<F, Fut>(&self, scope: Scope, name: &str, work: F) -> Result<Arc<Operation>>
+    pub fn spawn<F, Fut>(&self, name: &str, work: F) -> Result<Arc<Operation>>
     where
         F: FnOnce(Arc<Operation>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         let mut jobs = self.jobs.lock().unwrap();
         self.reap(&mut jobs);
-        let operation = self.register(scope, name, Arc::new(AtomicBool::new(false)))?;
+        let operation = self.register(name, Arc::new(AtomicBool::new(false)))?;
         let job = operation.clone();
         job.running();
         let execution_job = job.clone();
@@ -128,14 +156,13 @@ impl Operations {
     }
     pub fn spawn_blocking(
         &self,
-        scope: Scope,
         name: &str,
         flag: Arc<AtomicBool>,
         work: impl FnOnce(Arc<Operation>) -> Result<()> + Send + 'static,
     ) -> Result<Arc<Operation>> {
         let mut jobs = self.jobs.lock().unwrap();
         self.reap(&mut jobs);
-        let operation = self.register(scope, name, flag)?;
+        let operation = self.register(name, flag)?;
         let job = operation.clone();
         let worker = thread::Builder::new().name(name.into()).spawn(move || {
             let span = job.span();
@@ -201,50 +228,6 @@ impl Operations {
     }
 }
 
-pub struct RestoreLimit {
-    limit: AtomicUsize,
-    active: Mutex<usize>,
-    changed: Condvar,
-}
-pub struct RestorePermit(Arc<RestoreLimit>);
-impl RestoreLimit {
-    pub fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit: AtomicUsize::new(limit.max(1)),
-            active: Mutex::new(0),
-            changed: Condvar::new(),
-        })
-    }
-    pub fn configure(&self, limit: usize) {
-        self.limit.store(limit.max(1), Ordering::Release);
-        self.changed.notify_all();
-    }
-    pub fn acquire(self: &Arc<Self>, cancelled: &AtomicBool) -> Result<RestorePermit> {
-        let mut active = self.active.lock().unwrap();
-        loop {
-            ensure!(
-                !cancelled.load(Ordering::Acquire),
-                "Operation cancelled while queued"
-            );
-            if *active < self.limit.load(Ordering::Acquire) {
-                *active += 1;
-                return Ok(RestorePermit(self.clone()));
-            }
-            active = self
-                .changed
-                .wait_timeout(active, Duration::from_millis(100))
-                .unwrap()
-                .0;
-        }
-    }
-}
-impl Drop for RestorePermit {
-    fn drop(&mut self) {
-        *self.0.active.lock().unwrap() -= 1;
-        self.0.changed.notify_all();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,34 +235,17 @@ mod tests {
     async fn shutdown_cancels_and_joins_a_blocking_worker() -> Result<()> {
         let jobs = Operations::new(Handle::current());
         let (send, receive) = std::sync::mpsc::channel();
-        let job = jobs.spawn_blocking(
-            Scope::default(),
-            "test",
-            Arc::new(AtomicBool::new(false)),
-            move |job| {
-                while !job.flag.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(2));
-                }
-                send.send(())?;
-                anyhow::bail!("Cancelled")
-            },
-        )?;
+        let job = jobs.spawn_blocking("test", Arc::new(AtomicBool::new(false)), move |job| {
+            while !job.flag.load(Ordering::Acquire) {
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+            send.send(())?;
+            anyhow::bail!("Cancelled")
+        })?;
         jobs.join().await;
         receive.try_recv()?;
         assert!(matches!(job.status(), Status::Cancelled));
-        assert!(
-            jobs.spawn(Scope::default(), "late", |_| async { Ok(()) })
-                .is_err()
-        );
-        Ok(())
-    }
-    #[test]
-    fn queued_restore_can_be_cancelled_without_taking_a_permit() -> Result<()> {
-        let limit = RestoreLimit::new(1);
-        let permit = limit.acquire(&AtomicBool::new(false))?;
-        assert!(limit.acquire(&AtomicBool::new(true)).is_err());
-        drop(permit);
-        limit.acquire(&AtomicBool::new(false))?;
+        assert!(jobs.spawn("late", |_| async { Ok(()) }).is_err());
         Ok(())
     }
 }

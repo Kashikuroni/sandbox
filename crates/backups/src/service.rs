@@ -1,4 +1,4 @@
-//! Project-owned backup operations. UI subscriptions do not own the work.
+//! Backup operations for the single storage profile. UI subscriptions do not own the work.
 use crate::{
     backup_cache::{self, Cache, Progress, Snapshot, UpdateControl},
     backups::{self, Backup, DownloadError, StorageClient},
@@ -6,18 +6,20 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use sandbox_core::{
     StorageConfig,
-    models::{DatabaseEngine, Project, ProjectId, Scope},
     operations::{Operation, Operations},
 };
-use sandbox_platform::catalog::Catalog;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+use sandbox_platform::{catalog::Catalog, database};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 pub struct Service {
-    catalog: Catalog,
-    project: Mutex<Project>,
+    database: PathBuf,
+    storage: Mutex<StorageConfig>,
     pub cache: Cache,
     operations: Arc<Operations>,
     activity: Arc<AtomicUsize>,
@@ -39,16 +41,13 @@ impl Drop for Updating {
 }
 
 impl Service {
-    pub fn new(catalog: Catalog, id: ProjectId, operations: Arc<Operations>) -> Result<Arc<Self>> {
-        let project = catalog.project(&id)?;
-        crate::logging::register_credentials(
-            &project.storage.access_key,
-            &project.storage.secret_key,
-        );
+    pub fn new(catalog: Catalog, operations: Arc<Operations>) -> Result<Arc<Self>> {
+        let storage = database::load_storage_at(&catalog.database)?.unwrap_or_default();
+        crate::logging::register_credentials(&storage.access_key, &storage.secret_key);
         Ok(Arc::new(Self {
-            cache: Cache::for_project(catalog.clone(), id)?,
-            catalog,
-            project: Mutex::new(project),
+            cache: Cache::for_database(catalog.database.clone())?,
+            database: catalog.database,
+            storage: Mutex::new(storage),
             operations,
             activity: Arc::new(AtomicUsize::new(0)),
             revision: AtomicU64::new(0),
@@ -56,19 +55,19 @@ impl Service {
             preparation: Mutex::new(()),
         }))
     }
-    pub fn project(&self) -> Project {
-        self.project.lock().unwrap().clone()
+    pub fn storage(&self) -> StorageConfig {
+        self.storage.lock().unwrap().clone()
     }
-    fn reserve(&self) -> (Project, Activity) {
-        let project = self.project.lock().unwrap();
+    fn reserve(&self) -> (StorageConfig, Activity) {
+        let storage = self.storage.lock().unwrap();
         self.activity.fetch_add(1, Ordering::AcqRel);
-        (project.clone(), Activity(self.activity.clone()))
+        (storage.clone(), Activity(self.activity.clone()))
     }
     pub fn busy(&self) -> bool {
         self.activity.load(Ordering::Acquire) > 0
     }
     pub fn configure(&self, config: StorageConfig) -> Result<()> {
-        let mut project = self.project.lock().unwrap();
+        let mut storage = self.storage.lock().unwrap();
         ensure!(
             !self.busy(),
             "Wait for the current backup operations before changing the connection"
@@ -85,39 +84,12 @@ impl Service {
             "Storage endpoint must use HTTP(S)"
         );
         crate::logging::register_credentials(&config.access_key, &config.secret_key);
-        let mut next = project.clone();
-        next.storage = config;
-        self.catalog.save_project(&next)?;
-        *project = next;
+        database::save_storage_at(&self.database, &config)?;
+        *storage = config;
         self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
-    pub fn configure_prefixes(
-        &self,
-        databases: std::collections::BTreeMap<
-            sandbox_core::models::DatabaseId,
-            sandbox_core::models::DatabaseSpec,
-        >,
-    ) -> Result<()> {
-        let mut project = self.project.lock().unwrap();
-        ensure!(
-            self.activity.load(Ordering::Acquire) == 0 && self.update.lock().unwrap().is_none(),
-            "Wait for current backup operations before changing prefixes"
-        );
-        let mut next = project.clone();
-        next.databases = databases;
-        self.catalog.save_project(&next)?;
-        *project = next;
-        self.revision.fetch_add(1, Ordering::Release);
-        Ok(())
-    }
-    fn scope(project: &Project) -> Scope {
-        Scope {
-            project: Some(project.id.clone()),
-            ..Default::default()
-        }
-    }
-    /// Shared project cache: serialize preparation, reuse manual updates, cancel only our own download.
+    /// Shared cache: serialize preparation, reuse manual updates, cancel only our own download.
     pub fn ensure_latest(
         self: &Arc<Self>,
         cancel: &std::sync::atomic::AtomicBool,
@@ -142,25 +114,15 @@ impl Service {
                 }
             }
         };
-        let (project, _activity) = self.reserve();
+        let (storage, _activity) = self.reserve();
         while self.update.lock().unwrap().is_some() {
             check()?;
             std::thread::sleep(Duration::from_millis(100));
         }
-        let prefix = |engine| {
-            project
-                .databases
-                .values()
-                .find(|db| db.engine == engine)
-                .map(|db| db.prefix.clone())
-                .context("Backup source is not configured")
-        };
-        let ch = prefix(DatabaseEngine::ClickHouse)?;
-        let mysql = prefix(DatabaseEngine::MySql)?;
         let remote=self.operations.handle().block_on(async {
             let request=async {
-                let client=project.storage.client().await?;
-                let (ch,mysql)=tokio::try_join!(backups::latest_backup(&client,&project.storage.bucket,&ch),backups::latest_backup(&client,&project.storage.bucket,&mysql))?;
+                let client=storage.client().await?;
+                let (ch,mysql)=tokio::try_join!(backups::latest_backup(&client,&storage.bucket,backup_cache::SOURCES[0].1),backups::latest_backup(&client,&storage.bucket,backup_cache::SOURCES[1].1))?;
                 Ok::<_,anyhow::Error>([ch.context("No ClickHouse backup found")?,mysql.context("No MySQL backup found")?])
             };
             tokio::select!{result=request=>result,_=async{while !cancel.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(100)).await;}}=>Err(anyhow::anyhow!("Cancelled"))}
@@ -169,7 +131,7 @@ impl Service {
         let progress = Arc::new(progress);
         loop {
             check()?;
-            if self.cache.load()?.current(&project.storage, &remote) {
+            if self.cache.load()?.current(&storage, &remote) {
                 return Ok(());
             }
             if self.update.lock().unwrap().is_some() {
@@ -243,10 +205,9 @@ impl Service {
         self: &Arc<Self>,
         finished: impl FnOnce(std::result::Result<Snapshot, String>) + Send + 'static,
     ) -> Result<()> {
-        let (project, activity) = self.reserve();
+        let (_, activity) = self.reserve();
         let cache = self.cache.clone();
         self.operations.spawn_blocking(
-            Self::scope(&project),
             "Check local backups",
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             move |job| {
@@ -269,22 +230,11 @@ impl Service {
         finished: impl FnOnce(std::result::Result<Option<Backup>, String>) + Send + 'static,
     ) -> Result<()> {
         ensure!(index < 2, "Unknown backup source");
-        let (project, activity) = self.reserve();
-        let engine = if index == 0 {
-            DatabaseEngine::ClickHouse
-        } else {
-            DatabaseEngine::MySql
-        };
-        let prefix = project
-            .databases
-            .values()
-            .find(|db| db.engine == engine)
-            .context("Database source is not configured")?
-            .prefix
-            .clone();
-        self.operations.spawn(Self::scope(&project),"Check S3 backups",move |job|async move {
+        let (storage, activity) = self.reserve();
+        let prefix = backup_cache::SOURCES[index].1;
+        self.operations.spawn("Check S3 backups",move |job|async move {
             let _activity=activity;let mut cancel=job.cancellation();
-            let request=async {let client=project.storage.client().await?;backups::latest_backup(&client,&project.storage.bucket,&prefix).await};
+            let request=async {let client=storage.client().await?;backups::latest_backup(&client,&storage.bucket,prefix).await};
             let result=if job.flag.load(Ordering::Acquire){Err(anyhow::anyhow!("Cancelled"))}else{tokio::select!{result=request=>result,_=cancel.changed()=>Err(anyhow::anyhow!("Cancelled"))}}.map_err(|e|format!("{e:#}"));
             let outcome=result.as_ref().map(|_|()).map_err(|e|anyhow::anyhow!("{e}"));finished(result);outcome
         })?;
@@ -302,13 +252,13 @@ impl Service {
         *update = Some(control.clone());
         drop(update);
         let release = Updating(self.clone());
-        let (project, activity) = self.reserve();
+        let (storage, activity) = self.reserve();
         let cache = self.cache.clone();
         let action = control.clone();
-        let registration=self.operations.spawn(Self::scope(&project),"Download backups",move |job|async move {
+        let registration=self.operations.spawn("Download backups",move |job|async move {
             let _release=release;let _activity=activity;
             let mut cancel=job.cancellation();if job.flag.load(Ordering::Acquire){action.cancel();}
-            let work=backup_cache::update(cache,project.storage,remote,action.clone(),progress);tokio::pin!(work);
+            let work=backup_cache::update(cache,storage,remote,action.clone(),progress);tokio::pin!(work);
             let result=tokio::select!{biased;_=cancel.changed()=>{action.cancel();work.await},result=&mut work=>result};
             complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
         });
@@ -326,10 +276,10 @@ impl Service {
         *update = Some(control.clone());
         drop(update);
         let release = Updating(self.clone());
-        let (project, activity) = self.reserve();
+        let (_, activity) = self.reserve();
         let cache = self.cache.clone();
         let action = control.clone();
-        self.operations.spawn(Self::scope(&project),"Verify backups",move |job|async move {
+        self.operations.spawn("Verify backups",move |job|async move {
             let _release=release;let _activity=activity;let mut cancel=job.cancellation();
             if job.flag.load(Ordering::Acquire){action.cancel();}
             let check=action.clone();let mut worker=tokio::task::spawn_blocking(move ||backup_cache::verify_local(cache,check,progress));
@@ -365,8 +315,7 @@ mod tests {
         let executor = tokio::runtime::Runtime::new()?;
         let operations = Operations::new(executor.handle().clone());
         let catalog = Catalog::open(root.join("application.sqlite3"))?;
-        let project = catalog.projects()?.remove(0);
-        let service = Service::new(catalog, project.id, operations.clone())?;
+        let service = Service::new(catalog, operations.clone())?;
         let guard = service.preparation.lock().unwrap();
         let foreign = UpdateControl::new();
         *service.update.lock().unwrap() = Some(foreign.clone());
@@ -392,10 +341,6 @@ mod tests {
         drop(guard);
         executor.block_on(operations.join());
         drop(service);
-        fs_cleanup(root)?;
-        Ok(())
-    }
-    fn fs_cleanup(root: std::path::PathBuf) -> Result<()> {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

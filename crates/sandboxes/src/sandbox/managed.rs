@@ -4,9 +4,7 @@ use crate::sandbox_store::ManagedResources;
 use sandbox_platform::docker_connection::Connection;
 impl Manager {
     pub(super) fn docker(&self) -> Result<Docker> {
-        let Some((catalog, _, _)) = &self.store.scope else {
-            return Ok(self.docker.clone());
-        };
+        let catalog = &self.store.catalog;
         // Shared catalog connection serializes persistence; identity is always checked on reconnect.
         let mut connection: Option<Connection> = catalog.setting("docker_connection")?;
         if connection.is_none() {

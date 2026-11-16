@@ -1,7 +1,5 @@
 //! Persistent sandbox identity and generations; credentials stay out of Compose and env.
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
-use sandbox_core::models::{ProjectId, Sandbox, SandboxId};
+use anyhow::{Result, ensure};
 use sandbox_platform::catalog::Catalog;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,128 +47,50 @@ pub struct Saved {
 }
 #[derive(Clone)]
 pub struct Store {
+    pub catalog: Catalog,
     pub root: PathBuf,
     pub database: PathBuf,
     pub owner: String,
     pub password: String,
     pub root_password: String,
-    pub scope: Option<(Catalog, SandboxId, ProjectId)>,
 }
 impl Store {
-    pub fn scoped(catalog: Catalog, sandbox: Sandbox) -> Result<Self> {
-        let expected = catalog.root.join("sandboxes");
-        ensure!(
-            sandbox.root == expected || sandbox.root == expected.join(sandbox.id.as_str()),
-            "Invalid sandbox data directory"
-        );
-        ensure!(
-            valid_id(&catalog.owner)
-                && valid_id(&sandbox.password)
-                && valid_id(&sandbox.root_password),
-            "Invalid sandbox identity or credentials"
-        );
-        fs::create_dir_all(&sandbox.root)?;
-        crate::logging::register_credentials(&sandbox.password, &sandbox.root_password);
-        Ok(Self {
-            root: sandbox.root,
-            database: catalog.database.clone(),
-            owner: catalog.owner.clone(),
-            password: sandbox.password,
-            root_password: sandbox.root_password,
-            scope: Some((catalog, sandbox.id, sandbox.project_id)),
-        })
-    }
-    pub fn cache(&self) -> Result<crate::backup_cache::Cache> {
-        if let Some((catalog, _, project)) = &self.scope {
-            crate::backup_cache::Cache::for_project(catalog.clone(), project.clone())
-        } else {
-            crate::backup_cache::Cache::for_database(self.database.clone())
-        }
-    }
-    pub fn open(database: PathBuf) -> Result<Self> {
-        let parent = database.parent().context("Invalid application data path")?;
-        fs::create_dir_all(parent)?;
-        let root = parent.join("sandboxes");
+    pub fn open(catalog: Catalog) -> Result<Self> {
+        let root = catalog.root.join("sandboxes");
         fs::create_dir_all(&root)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         }
-        let db = Connection::open(&database)?;
-        db.busy_timeout(std::time::Duration::from_secs(3))?;
-        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS sandbox_identity(id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, password TEXT NOT NULL, root_password TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sandbox_state(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);")?;
-        let identity = db
-            .query_row(
-                "SELECT owner,password,root_password FROM sandbox_identity WHERE id=1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let (owner, password, root_password) = if let Some(identity) = identity {
-            identity
-        } else {
-            let values = (
-                crate::docker::nonce()?,
-                crate::docker::nonce()?,
-                crate::docker::nonce()?,
-            );
-            db.execute(
-                "INSERT INTO sandbox_identity VALUES(1,?1,?2,?3)",
-                params![values.0, values.1, values.2],
-            )?;
-            values
-        };
-        ensure!(valid_id(&owner), "Invalid sandbox owner identity");
         ensure!(
-            valid_id(&password) && valid_id(&root_password),
-            "Invalid sandbox credentials"
+            valid_id(&catalog.owner)
+                && valid_id(&catalog.password)
+                && valid_id(&catalog.root_password),
+            "Invalid sandbox identity or credentials"
         );
-        crate::logging::register_credentials(&password, &root_password);
+        crate::logging::register_credentials(&catalog.password, &catalog.root_password);
         Ok(Self {
             root,
-            database,
-            owner,
-            password,
-            root_password,
-            scope: None,
+            database: catalog.database.clone(),
+            owner: catalog.owner.clone(),
+            password: catalog.password.clone(),
+            root_password: catalog.root_password.clone(),
+            catalog,
         })
     }
-    fn db(&self) -> Result<Connection> {
-        let db = Connection::open(&self.database)?;
-        db.busy_timeout(std::time::Duration::from_secs(3))?;
-        db.execute_batch("PRAGMA synchronous=FULL;")?;
-        Ok(db)
+    pub fn cache(&self) -> Result<crate::backup_cache::Cache> {
+        crate::backup_cache::Cache::for_database(self.database.clone())
     }
     pub fn load(&self) -> Result<Saved> {
-        if let Some((catalog, id, _)) = &self.scope {
-            let saved: Saved = catalog.sandbox_state(id)?;
-            for instance in saved
-                .active
-                .iter()
-                .chain(saved.pending.iter())
-                .chain(saved.retired.iter())
-            {
-                self.validate(instance)?;
-            }
-            return Ok(saved);
-        }
-        let json: Option<String> = self
-            .db()?
-            .query_row("SELECT json FROM sandbox_state WHERE id=1", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let saved: Saved = json
-            .map(|j| serde_json::from_str(&j))
-            .transpose()?
-            .unwrap_or_default();
+        let saved: Saved = self.catalog.sandbox_state()?;
+        self.validate_saved(&saved)?;
+        Ok(saved)
+    }
+    pub fn save(&self, saved: &Saved) -> Result<()> {
+        self.catalog.save_sandbox_state(saved)
+    }
+    fn validate_saved(&self, saved: &Saved) -> Result<()> {
         for instance in saved
             .active
             .iter()
@@ -179,13 +99,6 @@ impl Store {
         {
             self.validate(instance)?;
         }
-        Ok(saved)
-    }
-    pub fn save(&self, saved: &Saved) -> Result<()> {
-        if let Some((catalog, id, _)) = &self.scope {
-            return catalog.save_sandbox_state(id, saved);
-        }
-        self.db()?.execute("INSERT INTO sandbox_state VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET json=excluded.json",params![serde_json::to_string(saved)?])?;
         Ok(())
     }
     pub fn validate(&self, instance: &Instance) -> Result<()> {
@@ -225,4 +138,52 @@ pub fn valid_id(id: &str) -> bool {
 }
 pub fn service_file(directory: &Path, name: &str, body: &str) -> Result<()> {
     crate::docker::private_file(&directory.join(name), body.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn state_roundtrips_through_the_catalog() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "sandbox-store-{}",
+            sandbox_platform::docker::nonce()?
+        ));
+        let catalog = Catalog::open(root.join("application.sqlite3"))?;
+        let store = Store::open(catalog.clone())?;
+        assert_eq!(store.owner, catalog.owner);
+        assert_eq!(store.root, catalog.root.join("sandboxes"));
+        assert!(store.load()?.active.is_none());
+        let id = crate::docker::nonce()?;
+        let instance = Instance {
+            project: format!("sp-{}-{}", &store.owner[..12], &id[..12]),
+            id,
+            ports: [3306, 8123, 9000],
+            dynamic_ports: false,
+            backups: Default::default(),
+            backup_set: None,
+            created: String::new(),
+            tables: [0; 2],
+        };
+        let id = instance.id.clone();
+        let saved = Saved {
+            active: Some(instance),
+            ..Default::default()
+        };
+        store.save(&saved)?;
+        assert_eq!(store.load()?.active.unwrap().id, id);
+        // The persisted JSON is opaque to the table; invalid identities are rejected on load.
+        let raw = rusqlite::Connection::open(store.database.clone())?;
+        let manifest: Option<String> = raw
+            .query_row(
+                "SELECT json FROM settings WHERE key='sandbox_state'",
+                [],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .unwrap_or(None);
+        assert!(manifest.is_some());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

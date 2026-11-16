@@ -16,7 +16,7 @@ pub struct Line {
     pub process: String,
     pub text: String,
     #[serde(default)]
-    pub scope: sandbox_core::models::Scope,
+    pub operation: Option<sandbox_core::operations::OperationId>,
 }
 pub struct Memory {
     lines: Mutex<VecDeque<Line>>,
@@ -36,27 +36,13 @@ impl Default for Memory {
 }
 pub struct ProcessLog {
     memory: Arc<Memory>,
-    scope: sandbox_core::models::Scope,
     files: Mutex<LogFiles>,
     pub revision: Arc<AtomicU64>,
     secrets: Vec<String>,
-    operation: Mutex<Option<sandbox_core::models::OperationId>>,
+    operation: Mutex<Option<sandbox_core::operations::OperationId>>,
 }
 impl ProcessLog {
-    pub fn new(directory: PathBuf, secrets: Vec<String>) -> Self {
-        Self::scoped(
-            directory,
-            secrets,
-            Default::default(),
-            Arc::new(Memory::default()),
-        )
-    }
-    pub fn scoped(
-        directory: PathBuf,
-        secrets: Vec<String>,
-        scope: sandbox_core::models::Scope,
-        memory: Arc<Memory>,
-    ) -> Self {
+    pub fn new(directory: PathBuf, secrets: Vec<String>, memory: Arc<Memory>) -> Self {
         let session = format!(
             "{}-{}",
             chrono::Utc::now().timestamp_millis(),
@@ -65,7 +51,6 @@ impl ProcessLog {
         Self {
             revision: memory.revision.clone(),
             memory,
-            scope,
             files: Mutex::new(LogFiles::new(
                 Some(directory),
                 session,
@@ -84,7 +69,7 @@ impl ProcessLog {
         self.files.lock().unwrap().configure(policy);
         self.revision.fetch_add(1, Ordering::Release);
     }
-    pub fn set_operation(&self, id: Option<sandbox_core::models::OperationId>) {
+    pub fn set_operation(&self, id: Option<sandbox_core::operations::OperationId>) {
         *self.operation.lock().unwrap() = id;
     }
     pub fn append(&self, process: &str, mut text: String) {
@@ -93,14 +78,12 @@ impl ProcessLog {
             text = text.replace(secret, "[redacted]");
         }
         let mut lines = self.memory.lines.lock().unwrap();
-        let mut scope = self.scope.clone();
-        scope.operation = self.operation.lock().unwrap().clone();
         let line = Line {
             seq: self.memory.sequence.fetch_add(1, Ordering::Relaxed),
             time: chrono::Local::now().format("%d.%m.%Y %H:%M:%S").to_string(),
             process: process.into(),
             text,
-            scope,
+            operation: self.operation.lock().unwrap().clone(),
         };
         let mut bytes = serde_json::to_vec(&line).unwrap_or_default();
         bytes.push(b'\n');
@@ -119,16 +102,7 @@ impl ProcessLog {
         self.revision.fetch_add(1, Ordering::Release);
     }
     pub fn snapshot(&self) -> Vec<Line> {
-        self.memory
-            .lines
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| {
-                line.scope.project == self.scope.project && line.scope.sandbox == self.scope.sandbox
-            })
-            .cloned()
-            .collect()
+        self.memory.lines.lock().unwrap().iter().cloned().collect()
     }
     pub fn flush(&self) {
         let _ = self.files.lock().unwrap().flush();
@@ -139,27 +113,22 @@ impl ProcessLog {
 mod tests {
     use super::*;
     #[test]
-    fn shared_memory_has_one_global_limit_and_keeps_contexts_separate() -> anyhow::Result<()> {
+    fn shared_memory_has_one_global_limit() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!(
             "sandbox-process-scopes-{}",
             crate::docker::nonce()?
         ));
         let memory = Arc::new(Memory::default());
-        let scope = |id: &str| sandbox_core::models::Scope {
-            project: Some(sandbox_core::models::ProjectId::try_from("project".to_owned()).unwrap()),
-            sandbox: Some(sandbox_core::models::SandboxId::try_from(id.to_owned()).unwrap()),
-            operation: None,
-        };
-        let first = ProcessLog::scoped(root.join("first"), vec![], scope("first"), memory.clone());
-        let second = ProcessLog::scoped(root.join("second"), vec![], scope("second"), memory);
+        let first = ProcessLog::new(root.join("first"), vec![], memory.clone());
+        let second = ProcessLog::new(root.join("second"), vec![], memory);
         first.configure(2, Default::default());
         first.append("mysql", "old".into());
         second.append("api", "other".into());
         first.append("mysql", "new".into());
-        assert_eq!(first.snapshot().len(), 1);
-        assert_eq!(second.snapshot().len(), 1);
-        assert_eq!(first.snapshot()[0].text, "new");
-        assert_ne!(first.snapshot()[0].seq, second.snapshot()[0].seq);
+        assert_eq!(first.snapshot().len(), 2);
+        assert_eq!(second.snapshot().len(), 2);
+        assert_eq!(first.snapshot()[1].text, "new");
+        assert_ne!(first.snapshot()[1].seq, second.snapshot()[0].seq);
         first.flush();
         second.flush();
         std::fs::remove_dir_all(root)?;
@@ -170,7 +139,11 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("sandbox-process-log-{}", crate::docker::nonce()?));
         let secret = "private-test-password";
-        let logs = ProcessLog::new(root.clone(), vec![secret.into()]);
+        let logs = ProcessLog::new(
+            root.clone(),
+            vec![secret.into()],
+            Arc::new(Memory::default()),
+        );
         logs.append("mysql", format!("first line\nsecond line {secret}"));
         logs.flush();
         assert_eq!(

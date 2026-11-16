@@ -197,12 +197,7 @@ impl SandboxesView {
         self.lines = lines;
     }
     fn run_sandbox(&mut self, replace: bool, cx: &mut Context<Self>) {
-        let result = self
-            .manager
-            .as_ref()
-            .and_then(|m| m.store.scope.as_ref())
-            .ok_or_else(|| anyhow::anyhow!("Choose a working copy first"))
-            .and_then(|(_, id, _)| self.application.run_sandbox(id, replace));
+        let result = self.application.run_sandbox(replace);
         self.error = result
             .err()
             .map(|e| crate::logging::redact(&format!("{e:#}")));

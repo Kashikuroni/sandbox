@@ -1,10 +1,7 @@
 //! Installation-scoped services. Windows only hold handles to this owner.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use sandbox_backups::service::Service as Backups;
-use sandbox_core::{
-    models::{ProjectId, SandboxId, Scope},
-    operations::{Operations, RestoreLimit},
-};
+use sandbox_core::operations::Operations;
 use sandbox_platform::{
     catalog::Catalog,
     database::database_path,
@@ -13,7 +10,6 @@ use sandbox_platform::{
 use sandbox_sandboxes::sandbox::Manager;
 use sandbox_settings::settings::Settings;
 use std::{
-    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     path::PathBuf,
     sync::{
@@ -32,9 +28,8 @@ pub struct Shutdown {
 pub struct Runtime {
     pub catalog: Catalog,
     pub operations: Arc<Operations>,
-    pub limit: Arc<RestoreLimit>,
-    controllers: Mutex<BTreeMap<SandboxId, Arc<Manager>>>,
-    backups: Mutex<BTreeMap<ProjectId, Arc<Backups>>>,
+    backups: Arc<Backups>,
+    controller: Arc<Manager>,
     session: String,
     process_memory: Arc<sandbox_telemetry::process_log::Memory>,
     log_policy: Mutex<(usize, sandbox_core::LogSettings)>,
@@ -61,7 +56,7 @@ impl Runtime {
     ) -> Result<Arc<Self>> {
         let root = database.parent().context("Invalid application directory")?;
         fs::create_dir_all(root.join("sandboxes"))?;
-        // Same installation lock as the previous single-sandbox release.
+        // Only one controller may manage this installation's databases.
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -72,12 +67,20 @@ impl Runtime {
             .context("Another Sandbox Prepare instance is managing these resources")?;
         let catalog = Catalog::open(database)?;
         let session = docker::nonce()?;
+        let operations = Operations::new(handle);
+        // Opening a backup service only registers secrets; it does not reread archives.
+        let backups = Backups::new(catalog.clone(), operations.clone())?;
+        let controller = Manager::open(
+            catalog.clone(),
+            operations.clone(),
+            session.clone(),
+            Arc::new(Default::default()),
+        )?;
         let runtime = Arc::new(Self {
             catalog,
-            operations: Operations::new(handle),
-            limit: RestoreLimit::new(settings.max_parallel_restores),
-            controllers: Mutex::new(BTreeMap::new()),
-            backups: Mutex::new(BTreeMap::new()),
+            operations,
+            backups,
+            controller,
             session,
             process_memory: Arc::new(Default::default()),
             log_policy: Mutex::new((settings.current_log_limit, settings.logging)),
@@ -87,33 +90,37 @@ impl Runtime {
             _lock: lock,
             shutdown_gate: Mutex::new(()),
         });
-        // Opening a backup service only registers secrets; it does not reread archives.
-        for project in runtime.catalog.projects()? {
-            runtime.backups(&project.id)?;
-        }
-        for sandbox in runtime.catalog.sandboxes()? {
-            runtime.manager(&sandbox.id)?;
-        }
+        let (limit, policy) = *runtime.log_policy.lock().unwrap();
+        runtime.controller.logs.configure(limit, policy);
         runtime.configure(settings);
         if refresh {
             runtime.refresh_sandboxes()?;
         }
         Ok(runtime)
     }
+    pub fn backups(&self) -> Arc<Backups> {
+        self.backups.clone()
+    }
+    pub fn manager(&self) -> Arc<Manager> {
+        self.controller.clone()
+    }
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+    pub fn process_memory(&self) -> Arc<sandbox_telemetry::process_log::Memory> {
+        self.process_memory.clone()
+    }
     fn refresh_sandboxes(self: &Arc<Self>) -> Result<()> {
         let weak = Arc::downgrade(self);
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
-        self.operations.spawn_blocking(
-            Scope::default(),
-            "Refresh database state",
-            cancel,
-            move |_| {
+        self.operations
+            .spawn_blocking("Refresh database state", cancel, move |_| {
                 while !signal.load(Ordering::Acquire) {
                     if let Some(runtime) = weak.upgrade() {
-                        for manager in runtime.controllers.lock().unwrap().values() {
-                            manager.launch(sandbox_sandboxes::sandbox::Action::Refresh);
-                        }
+                        runtime
+                            .controller
+                            .launch(sandbox_sandboxes::sandbox::Action::Refresh);
                     }
                     for _ in 0..50 {
                         if signal.load(Ordering::Acquire) {
@@ -123,60 +130,18 @@ impl Runtime {
                     }
                 }
                 Ok(())
-            },
-        )?;
+            })?;
         Ok(())
     }
-    pub fn backups(&self, id: &ProjectId) -> Result<Arc<Backups>> {
-        let mut services = self.backups.lock().unwrap();
-        if let Some(service) = services.get(id) {
-            return Ok(service.clone());
-        }
-        ensure!(!self.is_stopping(), "Application is shutting down");
-        let service = Backups::new(self.catalog.clone(), id.clone(), self.operations.clone())?;
-        services.insert(id.clone(), service.clone());
-        Ok(service)
-    }
-    pub fn sandbox_status(&self, id: &SandboxId) -> Option<sandbox_sandboxes::sandbox::State> {
-        self.controllers
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|manager| manager.snapshot())
-    }
-    pub fn manager(&self, id: &SandboxId) -> Result<Arc<Manager>> {
-        let mut controllers = self.controllers.lock().unwrap();
-        if let Some(manager) = controllers.get(id) {
-            return Ok(manager.clone());
-        }
-        ensure!(!self.is_stopping(), "Application is shutting down");
-        let manager = Manager::scoped(
-            self.catalog.clone(),
-            self.catalog.sandbox(id)?,
-            self.operations.clone(),
-            self.limit.clone(),
-            self.session.clone(),
-            self.process_memory.clone(),
-        )?;
-        let (limit, policy) = *self.log_policy.lock().unwrap();
-        manager.logs.configure(limit, policy);
-        controllers.insert(id.clone(), manager.clone());
-        Ok(manager)
-    }
     pub fn configure(&self, settings: &Settings) {
-        self.limit.configure(settings.max_parallel_restores);
         *self.log_policy.lock().unwrap() = (settings.current_log_limit, settings.logging);
-        for manager in self.controllers.lock().unwrap().values() {
-            manager
-                .logs
-                .configure(settings.current_log_limit, settings.logging);
-        }
+        self.controller
+            .logs
+            .configure(settings.current_log_limit, settings.logging);
     }
     pub fn database_operation_running(&self) -> bool {
-        self.controllers.lock().unwrap().values().any(|m| {
-            let s = m.snapshot();
-            s.busy && s.lifecycle
-        })
+        let state = self.controller.snapshot();
+        state.busy && state.lifecycle
     }
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
@@ -224,27 +189,7 @@ impl Runtime {
         self.stopping.store(true, Ordering::Release);
         self.operations.stop();
         self.operations.handle().block_on(self.operations.join());
-        let controllers: Vec<_> = self.controllers.lock().unwrap().values().cloned().collect();
-        let results = thread::scope(|scope| {
-            let workers: Vec<_> = controllers
-                .iter()
-                .map(|manager| scope.spawn(move || manager.shutdown_blocking()))
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Shutdown worker panicked")))
-                })
-                .collect::<Vec<_>>()
-        });
-        let errors: Vec<_> = results
-            .into_iter()
-            .filter_map(Result::err)
-            .map(|e| format!("{e:#}"))
-            .collect();
-        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        self.controller.shutdown_blocking()?;
         sandbox_telemetry::logging::flush_if_initialized()?;
         Ok(())
     }
@@ -269,16 +214,12 @@ mod tests {
                 root.join("application.sqlite3"),
                 executor.handle().clone(),
                 &Settings::default(),
-                false
+                false,
             )
             .is_err()
         );
         app.shutdown_blocking()?;
-        assert!(
-            app.operations
-                .spawn(Default::default(), "late", |_| async { Ok(()) })
-                .is_err()
-        );
+        assert!(app.operations.spawn("late", |_| async { Ok(()) }).is_err());
         drop(app);
         fs::remove_dir_all(root)?;
         Ok(())
@@ -288,6 +229,7 @@ mod tests {
 #[cfg(test)]
 mod docker_tests {
     use super::*;
+    use anyhow::ensure;
     use sandbox_platform::docker::Docker;
     use sandbox_sandboxes::{
         sandbox::MYSQL_IMAGE,
@@ -322,64 +264,58 @@ mod docker_tests {
             &Settings::default(),
             false,
         )?;
-        let project = app.catalog.projects()?.remove(0);
+        let manager = app.manager();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while manager.snapshot().busy {
+            ensure!(Instant::now() < deadline, "Preflight timed out");
+            thread::sleep(Duration::from_millis(50));
+        }
         let docker = Docker::discover();
         let mut cleanup = Cleanup {
             docker: docker.clone(),
             names: vec![],
             root: root.clone(),
         };
-        for index in 0..2 {
-            let record = app
-                .catalog
-                .create_sandbox(project.id.clone(), format!("Fixture {index}"))?;
-            let manager = app.manager(&record.id)?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while manager.snapshot().busy {
-                ensure!(Instant::now() < deadline, "Preflight timed out");
-                thread::sleep(Duration::from_millis(50));
-            }
-            let id = docker::nonce()?;
-            let instance = Instance {
-                id: id.clone(),
-                project: format!("sp-{}-{}", &app.catalog.owner[..12], &id[..12]),
-                ports: [0; 3],
-                dynamic_ports: false,
-                backups: Default::default(),
-                backup_set: None,
-                created: String::new(),
-                tables: [0; 2],
-            };
-            manager.store.save(&Saved {
-                active: Some(instance.clone()),
-                ..Default::default()
-            })?;
-            for service in ["mysql", "clickhouse", "app-api"] {
-                let name = manager.store.container(&instance, service);
-                cleanup.names.push(name.clone());
-                docker.output(
-                    &docker::strings(&[
-                        "run",
-                        "-d",
-                        "--name",
-                        &name,
-                        "--network",
-                        "none",
-                        "--label",
-                        &format!(
-                            "ru.mentormarketplace.sandbox-prepare.owner={}",
-                            app.catalog.owner
-                        ),
-                        "--label",
-                        &format!("ru.mentormarketplace.sandbox-prepare.instance={id}"),
-                        "--entrypoint",
-                        "sleep",
-                        MYSQL_IMAGE,
-                        "120",
-                    ]),
-                    Duration::from_secs(30),
-                )?;
-            }
+        let id = docker::nonce()?;
+        let instance = Instance {
+            id: id.clone(),
+            project: format!("sp-{}-{}", &app.catalog.owner[..12], &id[..12]),
+            ports: [0; 3],
+            dynamic_ports: false,
+            backups: Default::default(),
+            backup_set: None,
+            created: String::new(),
+            tables: [0; 2],
+        };
+        manager.store.save(&Saved {
+            active: Some(instance.clone()),
+            ..Default::default()
+        })?;
+        for service in ["mysql", "clickhouse", "app-api"] {
+            let name = manager.store.container(&instance, service);
+            cleanup.names.push(name.clone());
+            docker.output(
+                &docker::strings(&[
+                    "run",
+                    "-d",
+                    "--name",
+                    &name,
+                    "--network",
+                    "none",
+                    "--label",
+                    &format!(
+                        "ru.mentormarketplace.sandbox-prepare.owner={}",
+                        app.catalog.owner
+                    ),
+                    "--label",
+                    &format!("ru.mentormarketplace.sandbox-prepare.instance={id}"),
+                    "--entrypoint",
+                    "sleep",
+                    MYSQL_IMAGE,
+                    "120",
+                ]),
+                Duration::from_secs(30),
+            )?;
         }
         let foreign = format!("sp-foreign-{}", &docker::nonce()?[..12]);
         cleanup.names.push(foreign.clone());

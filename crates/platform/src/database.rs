@@ -36,7 +36,7 @@ fn open(path: &Path) -> Result<Connection> {
 }
 
 pub fn load_storage() -> Result<Option<StorageConfig>> {
-    let result = (|| read(&open(&database_path()?)?))();
+    let result = load_storage_at(&database_path()?);
     match &result {
         Ok(config) => {
             tracing::debug!(target:"app::storage",configured=config.is_some(),"Storage settings loaded")
@@ -47,8 +47,11 @@ pub fn load_storage() -> Result<Option<StorageConfig>> {
     }
     result
 }
+pub fn load_storage_at(path: &Path) -> Result<Option<StorageConfig>> {
+    read(&open(path)?)
+}
 pub fn save_storage(config: &StorageConfig) -> Result<()> {
-    let result = (|| write(&open(&database_path()?)?, config))();
+    let result = save_storage_at(&database_path()?, config);
     match &result {
         Ok(()) => tracing::info!(target:"app::storage","Storage connection saved"),
         Err(error) => {
@@ -56,6 +59,9 @@ pub fn save_storage(config: &StorageConfig) -> Result<()> {
         }
     }
     result
+}
+pub fn save_storage_at(path: &Path, config: &StorageConfig) -> Result<()> {
+    write(&open(path)?, config)
 }
 fn read(db: &Connection) -> Result<Option<StorageConfig>> {
     Ok(db
