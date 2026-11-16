@@ -8,7 +8,6 @@ pub use sandbox_telemetry::process_log;
 use sandbox_ui::selectable_text::SelectableText;
 pub use sandbox_ui::{icons, text_input, theme};
 use std::sync::Arc;
-mod connection_view;
 mod context_bar;
 mod logs_view;
 mod projects_view;
@@ -180,16 +179,6 @@ impl Workspace {
         });
         cx.subscribe(
             &sandbox,
-            |this, _, _: &sandboxes_view::ConfigureConnections, cx| {
-                this.active_section = Section::Projects;
-                this.projects
-                    .update(cx, |view, cx| view.show_connections(cx));
-                cx.notify();
-            },
-        )
-        .detach();
-        cx.subscribe(
-            &sandbox,
             |this, _, _: &sandboxes_view::ViewProcesses, cx| {
                 this.active_section = Section::Processes;
                 cx.notify();
@@ -228,7 +217,7 @@ impl Workspace {
             .unwrap_or(true)
         });
         cx.on_app_quit(|workspace, _cx| {
-            if let Err(error)=workspace.application.shutdown_blocking() {tracing::error!(target:"app::sandbox",%error,"Shutdown failed; watchdog will retry");}
+            if let Err(error)=workspace.application.shutdown_blocking() {tracing::error!(target:"app::sandbox",%error,"Shutdown failed; retry closing to try again");}
             async {}
         })
         .detach();
@@ -248,18 +237,10 @@ impl Workspace {
                             #[cfg(debug_assertions)]
                             if std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
                                 && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some()
+                                && let Ok("sandbox") =
+                                    std::env::var("SANDBOX_PREPARE_UI_PREVIEW_SCREEN").as_deref()
                             {
-                                match std::env::var("SANDBOX_PREPARE_UI_PREVIEW_SCREEN").as_deref()
-                                {
-                                    Ok("launch" | "preparation" | "removal") => {
-                                        workspace.active_section = Section::Projects;
-                                        workspace
-                                            .projects
-                                            .update(cx, |view, cx| view.show_connections(cx));
-                                    }
-                                    Ok("sandbox") => workspace.active_section = Section::Sandboxes,
-                                    _ => {}
-                                }
+                                workspace.active_section = Section::Sandboxes;
                             }
                         }
                         if workspace.exit_wait
@@ -320,17 +301,9 @@ impl Workspace {
         #[cfg(debug_assertions)]
         if std::env::var_os("SANDBOX_PREPARE_TEST_DATA_DIR").is_some()
             && std::env::var_os("SANDBOX_PREPARE_UI_PREVIEW").is_some()
+            && let Ok("sandbox") = std::env::var("SANDBOX_PREPARE_UI_PREVIEW_SCREEN").as_deref()
         {
-            match std::env::var("SANDBOX_PREPARE_UI_PREVIEW_SCREEN").as_deref() {
-                Ok("launch" | "preparation" | "removal") => {
-                    workspace.active_section = Section::Projects;
-                    workspace
-                        .projects
-                        .update(cx, |view, cx| view.show_connections(cx));
-                }
-                Ok("sandbox") => workspace.active_section = Section::Sandboxes,
-                _ => {}
-            }
+            workspace.active_section = Section::Sandboxes;
         }
 
         #[cfg(debug_assertions)]

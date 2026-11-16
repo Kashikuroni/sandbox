@@ -19,14 +19,10 @@ enum Confirmation {
     Recreate,
     Delete,
 }
-pub struct ConfigureConnections;
 pub struct ViewProcesses;
 impl gpui::EventEmitter<ViewProcesses> for SandboxesView {}
-impl gpui::EventEmitter<ConfigureConnections> for SandboxesView {}
 pub struct SandboxesView {
     application: Arc<sandbox_runtime::Runtime>,
-    monitoring: gpui::Entity<crate::connection_view::ConnectionView>,
-    external: bool,
     manager: Option<Arc<Manager>>,
     error: Option<String>,
     theme: ThemeMode,
@@ -98,16 +94,7 @@ impl SandboxesView {
             }
         })
         .detach();
-        let id = manager
-            .as_ref()
-            .and_then(|m| m.store.scope.as_ref())
-            .map(|(_, id, _)| id.clone());
-        let monitoring = cx.new(|cx| {
-            crate::connection_view::ConnectionView::new(application.clone(), id, theme, cx)
-        });
         Self {
-            monitoring,
-            external: false,
             application,
             manager,
             error,
@@ -130,11 +117,6 @@ impl SandboxesView {
         }
     }
     pub fn set_manager(&mut self, manager: Option<Arc<Manager>>, cx: &mut Context<Self>) {
-        let id = manager
-            .as_ref()
-            .and_then(|m| m.store.scope.as_ref())
-            .map(|(_, id, _)| id.clone());
-        self.monitoring.update(cx, |v, cx| v.context(id, cx));
         self.manager = manager;
         self.error = None;
         self.revision = u64::MAX;
@@ -157,7 +139,6 @@ impl SandboxesView {
         }
     }
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
-        self.monitoring.update(cx, |v, cx| v.set_theme(theme, cx));
         self.theme = theme;
         self.process_picker
             .update(cx, |picker, cx| picker.set_theme(theme, cx));
@@ -334,14 +315,6 @@ impl SandboxesView {
                             !busy && active.is_some(),
                             cx,
                             |view, window, cx| view.confirm(Confirmation::Recreate, window, cx),
-                        ))
-                        .child(button(
-                            "configure-launch",
-                            "Connection & monitoring",
-                            palette,
-                            !busy,
-                            cx,
-                            |_, _, cx| cx.emit(ConfigureConnections),
                         ))
                         .child(button(
                             "sandbox-stop",
@@ -528,56 +501,12 @@ impl SandboxesView {
                 },
             )));
         } else {
-            page=page.child(div().py_4().text_sm().child("Prepare databases downloads current backups and restores missing databases. Launch your project manually, then attach monitoring. Existing database changes are kept."));
+            page=page.child(div().py_4().text_sm().child("Prepare databases downloads current backups and restores missing databases. Existing database changes are kept."));
         }
         page.child(div().text_sm().text_color(rgb(palette.text_muted)).child("Databases keep running when Sandbox Prepare closes. Stop preserves data; Delete removes only managed database data. Your project is never stopped or deleted."))
     }
     fn processes_page(&self, palette: Palette, cx: &mut Context<Self>) -> Div {
-        let tabs = div()
-            .flex()
-            .gap_2()
-            .p_2()
-            .child(button(
-                "internal-processes",
-                "Sandbox operations",
-                palette,
-                true,
-                cx,
-                |v, _, cx| {
-                    v.external = false;
-                    cx.notify();
-                },
-            ))
-            .child(button(
-                "external-processes",
-                "Observed containers",
-                palette,
-                true,
-                cx,
-                |v, _, cx| {
-                    v.external = true;
-                    cx.notify();
-                },
-            ));
-        if self.external {
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(tabs)
-                .child(
-                    div()
-                        .id("monitor-process-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_4()
-                        .child(self.monitoring.clone()),
-                );
-        }
         div()
-            .child(tabs)
             .flex()
             .flex_col()
             .flex_1()

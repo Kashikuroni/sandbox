@@ -2,11 +2,12 @@ use super::*;
 use crate::backup_cache::Cache;
 use crate::{archive_check, backup_cache::Record, sandbox_store::valid_id};
 use rusqlite::{Connection, params};
+use std::process::Stdio;
 
 fn fixture() -> Result<(Arc<Manager>, std::path::PathBuf)> {
     let root = std::env::temp_dir().join(format!("sandbox-db-test-{}", crate::docker::nonce()?));
     fs::create_dir_all(&root)?;
-    let manager = Manager::at(root.join("application.sqlite3"), false)?;
+    let manager = Manager::at(root.join("application.sqlite3"))?;
     let started = Instant::now();
     while manager.snapshot().busy {
         ensure!(
@@ -381,95 +382,6 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
         "Unused stable network must be cleaned too"
     );
 
-    Ok(())
-}
-
-#[test]
-#[ignore = "Runs the built app watchdog against two disposable Docker containers"]
-fn watchdog_keeps_active_resources_when_parent_pipe_closes() -> Result<()> {
-    let docker = Docker::discover();
-    let owner = crate::docker::nonce()?;
-    let session = crate::docker::nonce()?;
-    let other = crate::docker::nonce()?;
-    let names = [
-        format!("sp-watchdog-{}", &session[..12]),
-        format!("sp-watchdog-{}", &other[..12]),
-    ];
-    struct Containers(Docker, [String; 2]);
-    impl Drop for Containers {
-        fn drop(&mut self) {
-            for name in &self.1 {
-                let _ = self.0.output(&strings(&["rm", "-f", "-v", name]), SHORT);
-            }
-        }
-    }
-    let _cleanup = Containers(docker.clone(), names.clone());
-    for (index, session) in [&session, &other].into_iter().enumerate() {
-        docker.output(
-            &strings(&[
-                "run",
-                "-d",
-                "--name",
-                &names[index],
-                "--network",
-                "none",
-                "--label",
-                &format!("{OWNER_LABEL}={owner}"),
-                "--label",
-                &format!("{SESSION_LABEL}={session}"),
-                "--entrypoint",
-                "sleep",
-                MYSQL_IMAGE,
-                "120",
-            ]),
-            SHORT,
-        )?;
-    }
-    let binary = std::env::current_exe()?
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("sandbox-prepare");
-    let mut child = Command::new(binary)
-        .arg("--sandbox-watchdog")
-        .arg(&owner)
-        .arg(&docker.binary)
-        .arg(&session)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    drop(child.stdin.take());
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "Watchdog failed");
-            break;
-        }
-        if started.elapsed() > Duration::from_secs(50) {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("Watchdog did not exit");
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(
-        docker
-            .output(
-                &strings(&["inspect", "--format", "{{.State.Running}}", &names[0]]),
-                SHORT
-            )?
-            .trim(),
-        "true"
-    );
-    assert_eq!(
-        docker
-            .output(
-                &strings(&["inspect", "--format", "{{.State.Running}}", &names[1]]),
-                SHORT
-            )?
-            .trim(),
-        "true"
-    );
     Ok(())
 }
 

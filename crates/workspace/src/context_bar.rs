@@ -223,16 +223,7 @@ impl Workspace {
                         job.cancel();
                     }
                 }
-                SourceEvent::Configure => {
-                    if this.sandbox_id.is_some() {
-                        this.active_section = Section::Projects;
-                        this.projects
-                            .update(cx, |view, cx| view.show_connections(cx));
-                    } else {
-                        this.context_error = Some("Choose a working copy first.".into());
-                        cx.notify();
-                    }
-                }
+                SourceEvent::Configure => {}
             },
         )
         .detach();
@@ -587,13 +578,7 @@ impl Workspace {
                                 .insert(project.clone(), Some(id.clone()));
                             if self.project_id == project && self.sandbox_id == previous {
                                 self.select_context(project, Some(id), cx);
-                                if run {
-                                    self.active_section = Section::Sandboxes;
-                                } else {
-                                    self.active_section = Section::Projects;
-                                    self.projects
-                                        .update(cx, |view, cx| view.show_connections(cx));
-                                }
+                                self.active_section = Section::Sandboxes;
                             }
                         }
                         Err(error) => {

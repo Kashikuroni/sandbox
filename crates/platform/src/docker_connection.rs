@@ -1,6 +1,6 @@
 //! A connection is pinned to an endpoint and daemon identity, never a mutable context name.
 use crate::docker::{Docker, strings};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{sync::atomic::AtomicBool, time::Duration};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -69,57 +69,4 @@ impl Connection {
         );
         Ok(())
     }
-}
-/// Old watchdogs do not hold the installation lock. Do not migrate while one can mutate Docker.
-pub fn reject_legacy_watchdog(database: &std::path::Path) -> Result<()> {
-    if !database.exists() {
-        return Ok(());
-    }
-    let db = rusqlite::Connection::open_with_flags(
-        database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    use rusqlite::OptionalExtension;
-    let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='installation')",
-        [],
-        |r| r.get(0),
-    )?;
-    let owner: Option<String> = if installed {
-        db.query_row("SELECT owner FROM installation WHERE id=1", [], |r| {
-            r.get(0)
-        })
-        .optional()?
-    } else {
-        let legacy: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sandbox_identity')",
-            [],
-            |r| r.get(0),
-        )?;
-        if legacy {
-            db.query_row("SELECT owner FROM sandbox_identity WHERE id=1", [], |r| {
-                r.get(0)
-            })
-            .optional()?
-        } else {
-            None
-        }
-    };
-    if let Some(owner) = owner {
-        let out = std::process::Command::new("/bin/ps")
-            .args(["-axo", "args="])
-            .output()
-            .context("Cannot check legacy watchdog processes; close previous version first")?;
-        ensure!(
-            out.status.success(),
-            "Cannot confirm legacy watchdog has exited"
-        );
-        ensure!(
-            !String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .any(|line| line.contains("--sandbox-watchdog") && line.contains(&owner)),
-            "A legacy sandbox watchdog is still running. Close the previous version and wait for its watchdog before migrating."
-        );
-    }
-    Ok(())
 }

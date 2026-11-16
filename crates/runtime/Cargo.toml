@@ -15,6 +15,3 @@ sandbox_settings.workspace = true
 sandbox_backups.workspace = true
 sandbox_sandboxes.workspace = true
 sandbox_projects.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-chrono.workspace = true

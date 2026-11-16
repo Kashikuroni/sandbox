@@ -21,7 +21,6 @@ pub struct ProjectsView {
     project: ProjectId,
     sandbox: Option<SandboxId>,
     theme: ThemeMode,
-    connections: Entity<crate::connection_view::ConnectionView>,
     project_name: Entity<TextInput>,
     location: Entity<TextInput>,
     mysql_prefix: Entity<TextInput>,
@@ -32,7 +31,6 @@ pub struct ProjectsView {
     request: u64,
     error: Option<String>,
     notice: Option<String>,
-    tab: usize,
     removal: Option<sandbox_projects::removal::RemovalReview>,
     removal_focus: [FocusHandle; 4],
     focus_removal: bool,
@@ -79,15 +77,11 @@ impl ProjectsView {
         let input = |value: &str, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(value.into(), false, theme, cx))
         };
-        let connections = cx.new(|cx| {
-            crate::connection_view::ConnectionView::new(app.clone(), sandbox.clone(), theme, cx)
-        });
         let mut view = Self {
             app,
             project,
             sandbox,
             theme,
-            connections,
             project_name: input("", cx),
             location: input("", cx),
             mysql_prefix: input("mysql/", cx),
@@ -98,7 +92,6 @@ impl ProjectsView {
             request: 0,
             error: None,
             notice: None,
-            tab: 0,
             removal: None,
             removal_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             focus_removal: false,
@@ -108,13 +101,8 @@ impl ProjectsView {
         view
     }
     pub fn prepare_project_form(&mut self, clone_remote: bool, cx: &mut Context<Self>) {
-        self.tab = 0;
         self.clone_remote = clone_remote;
         self.form_focus = Some(());
-        cx.notify();
-    }
-    pub fn show_connections(&mut self, cx: &mut Context<Self>) {
-        self.tab = 2;
         cx.notify();
     }
     pub fn context(
@@ -127,11 +115,10 @@ impl ProjectsView {
             return;
         }
         self.project = project;
-        self.sandbox = sandbox.clone();
+        self.sandbox = sandbox;
         self.operation = None;
         self.request += 1;
         self.removal = None;
-        self.connections.update(cx, |v, cx| v.context(sandbox, cx));
         self.load(cx);
         cx.notify();
     }
@@ -156,7 +143,6 @@ impl ProjectsView {
     }
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
         self.theme = theme;
-        self.connections.update(cx, |v, cx| v.set_theme(theme, cx));
         for field in [
             &self.project_name,
             &self.location,
@@ -175,7 +161,6 @@ impl ProjectsView {
                     Some("Project opened. Choose a working copy from the titlebar.".into());
             }
             Event::Removed(project, kept) => {
-                self.tab = 0;
                 cx.emit(Changed {
                     project,
                     sandbox: None,
@@ -567,26 +552,6 @@ impl Render for ProjectsView {
                     .text_color(rgb(p.text_muted))
                     .child(project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
             );
-        page = page.child(
-            div().flex().gap_1().children(
-                [(0, "Project"), (2, "Connection & monitoring")]
-                    .into_iter()
-                    .map(|(index, label)| {
-                        button(
-                            ("setup-tab", index),
-                            label,
-                            ready,
-                            p,
-                            cx,
-                            move |this, _, cx| {
-                                this.tab = index;
-                                cx.notify();
-                            },
-                        )
-                        .when(self.tab == index, |d| d.bg(rgb(p.element_selected)))
-                    }),
-            ),
-        );
         if let Some(error) = &self.error {
             page = page.child(
                 div()
@@ -624,113 +589,108 @@ impl Render for ProjectsView {
                     )),
             );
         }
-        if self.tab == 0 {
-            page = page
-                .child(heading("Add project", p))
-                .child(row("Name", self.project_name.clone(), p))
-                .child(row(
-                    if self.clone_remote {
-                        "Git repository URL"
-                    } else {
-                        "Local Git directory (optional)"
-                    },
-                    self.location.clone(),
-                    p,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .flex_wrap()
-                        .child(button(
-                            "repo-mode",
-                            if self.clone_remote {
-                                "Clone remote repository"
-                            } else {
-                                "Use local repository"
-                            },
-                            ready,
-                            p,
-                            cx,
-                            |this, _, cx| {
-                                this.clone_remote = !this.clone_remote;
-                                cx.notify();
-                            },
-                        ))
-                        .child(button(
-                            "add-project",
-                            "Add project",
-                            ready,
-                            p,
-                            cx,
-                            |this, _, cx| this.create_project(cx),
-                        )),
-                )
-                .child(heading("Backup locations", p))
-                .child(div().text_sm().text_color(rgb(p.text_muted)).child(
-                    "S3 connection and credentials: Settings → Storage for the selected project.",
-                ))
-                .child(row("MySQL prefix", self.mysql_prefix.clone(), p))
-                .child(row("ClickHouse prefix", self.ch_prefix.clone(), p))
-                .child(div().flex().child(button(
-                    "save-prefixes",
-                    "Save backup prefixes",
-                    ready,
-                    p,
-                    cx,
-                    |this, _, cx| {
-                        let result = (|| {
-                            let mut project = this.app.catalog.project(&this.project)?;
-                            for (id, field) in [
-                                ("mysql", &this.mysql_prefix),
-                                ("clickhouse", &this.ch_prefix),
-                            ] {
-                                let prefix = field.read(cx).value();
-                                anyhow::ensure!(
-                                    !prefix.trim().is_empty(),
-                                    "Enter both backup prefixes"
-                                );
-                                project
-                                    .databases
-                                    .iter_mut()
-                                    .find(|(key, _)| key.as_str() == id)
-                                    .unwrap()
-                                    .1
-                                    .prefix = prefix;
-                            }
-                            this.app
-                                .backups(&project.id)?
-                                .configure_prefixes(project.databases)?;
-                            Ok::<_, anyhow::Error>(())
-                        })();
-                        match result {
+        page = page
+            .child(heading("Add project", p))
+            .child(row("Name", self.project_name.clone(), p))
+            .child(row(
+                if self.clone_remote {
+                    "Git repository URL"
+                } else {
+                    "Local Git directory (optional)"
+                },
+                self.location.clone(),
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(button(
+                        "repo-mode",
+                        if self.clone_remote {
+                            "Clone remote repository"
+                        } else {
+                            "Use local repository"
+                        },
+                        ready,
+                        p,
+                        cx,
+                        |this, _, cx| {
+                            this.clone_remote = !this.clone_remote;
+                            cx.notify();
+                        },
+                    ))
+                    .child(button(
+                        "add-project",
+                        "Add project",
+                        ready,
+                        p,
+                        cx,
+                        |this, _, cx| this.create_project(cx),
+                    )),
+            )
+            .child(heading("Backup locations", p))
+            .child(div().text_sm().text_color(rgb(p.text_muted)).child(
+                "S3 connection and credentials: Settings → Storage for the selected project.",
+            ))
+            .child(row("MySQL prefix", self.mysql_prefix.clone(), p))
+            .child(row("ClickHouse prefix", self.ch_prefix.clone(), p))
+            .child(div().flex().child(button(
+                "save-prefixes",
+                "Save backup prefixes",
+                ready,
+                p,
+                cx,
+                |this, _, cx| {
+                    let result = (|| {
+                        let mut project = this.app.catalog.project(&this.project)?;
+                        for (id, field) in [
+                            ("mysql", &this.mysql_prefix),
+                            ("clickhouse", &this.ch_prefix),
+                        ] {
+                            let prefix = field.read(cx).value();
+                            anyhow::ensure!(
+                                !prefix.trim().is_empty(),
+                                "Enter both backup prefixes"
+                            );
+                            project
+                                .databases
+                                .iter_mut()
+                                .find(|(key, _)| key.as_str() == id)
+                                .unwrap()
+                                .1
+                                .prefix = prefix;
+                        }
+                        this.app
+                            .backups(&project.id)?
+                            .configure_prefixes(project.databases)?;
+                        Ok::<_, anyhow::Error>(())
+                    })();
+                    match result {
                         Ok(()) => this.notice = Some(
                             "Backup prefixes saved. Refresh Backups to check the new locations."
                                 .into(),
                         ),
                         Err(e) => this.error = Some(e.to_string()),
                     }
-                        cx.notify();
-                    },
-                )));
-        }
-        if self.tab == 2 {
-            page = page.child(self.connections.clone());
-            if sandbox.is_some() {
-                page = page.child(
-                    div().mt_4().child(
-                        button(
-                            "remove-sandbox",
-                            "Remove sandbox…",
-                            ready,
-                            p,
-                            cx,
-                            |this, _, cx| this.review_removal(cx),
-                        )
-                        .track_focus(&self.removal_focus[3]),
-                    ),
-                );
-            }
+                    cx.notify();
+                },
+            )));
+        if sandbox.is_some() {
+            page = page.child(
+                div().mt_4().child(
+                    button(
+                        "remove-sandbox",
+                        "Remove sandbox…",
+                        ready,
+                        p,
+                        cx,
+                        |this, _, cx| this.review_removal(cx),
+                    )
+                    .track_focus(&self.removal_focus[3]),
+                ),
+            );
         }
         if self.focus_removal {
             self.focus_removal = false;

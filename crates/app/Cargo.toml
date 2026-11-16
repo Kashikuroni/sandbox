@@ -6,4 +6,3 @@ publish.workspace = true
 
 [dependencies]
 sandbox_workspace.workspace = true
-sandbox_sandboxes.workspace = true

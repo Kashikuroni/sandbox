@@ -10,7 +10,7 @@ use sandbox_platform::{
     database::database_path,
     docker::{self},
 };
-use sandbox_sandboxes::sandbox::{Manager, Watchdog};
+use sandbox_sandboxes::sandbox::Manager;
 use sandbox_settings::settings::Settings;
 use std::{
     collections::BTreeMap,
@@ -34,7 +34,6 @@ pub struct Runtime {
     pub operations: Arc<Operations>,
     pub limit: Arc<RestoreLimit>,
     controllers: Mutex<BTreeMap<SandboxId, Arc<Manager>>>,
-    observers: Mutex<BTreeMap<SandboxId, Arc<monitoring::Observer>>>,
     backups: Mutex<BTreeMap<ProjectId, Arc<Backups>>>,
     session: String,
     process_memory: Arc<sandbox_telemetry::process_log::Memory>,
@@ -42,13 +41,11 @@ pub struct Runtime {
     stopping: AtomicBool,
     shutdown: Mutex<Shutdown>,
     exit_worker: Mutex<Option<thread::JoinHandle<()>>>,
-    watchdog: Mutex<Option<Watchdog>>,
     _lock: File,
     shutdown_gate: Mutex<()>,
     source_gate: Mutex<()>,
 }
 pub mod launch;
-pub mod monitoring;
 impl Runtime {
     pub fn open(handle: tokio::runtime::Handle, settings: &Settings) -> Result<Arc<Self>> {
         // Native previews use disposable data and no helper sharing the app bundle identity.
@@ -61,7 +58,7 @@ impl Runtime {
         database: PathBuf,
         handle: tokio::runtime::Handle,
         settings: &Settings,
-        watchdog: bool,
+        refresh: bool,
     ) -> Result<Arc<Self>> {
         let root = database.parent().context("Invalid application directory")?;
         fs::create_dir_all(root.join("sandboxes"))?;
@@ -74,16 +71,13 @@ impl Runtime {
             .open(root.join("sandboxes/.lock"))?;
         lock.try_lock()
             .context("Another Sandbox Prepare instance is managing these resources")?;
-        sandbox_platform::docker_connection::reject_legacy_watchdog(&database)?;
         let catalog = Catalog::open(database)?;
         let session = docker::nonce()?;
-        let guard = None; // Active databases and external applications outlive the GUI.
         let runtime = Arc::new(Self {
             catalog,
             operations: Operations::new(handle),
             limit: RestoreLimit::new(settings.max_parallel_restores),
             controllers: Mutex::new(BTreeMap::new()),
-            observers: Mutex::new(BTreeMap::new()),
             backups: Mutex::new(BTreeMap::new()),
             session,
             process_memory: Arc::new(Default::default()),
@@ -91,7 +85,6 @@ impl Runtime {
             stopping: AtomicBool::new(false),
             shutdown: Mutex::new(Shutdown::default()),
             exit_worker: Mutex::new(None),
-            watchdog: Mutex::new(guard),
             _lock: lock,
             shutdown_gate: Mutex::new(()),
             source_gate: Mutex::new(()),
@@ -102,11 +95,10 @@ impl Runtime {
         }
         for sandbox in runtime.catalog.sandboxes()? {
             runtime.manager(&sandbox.id)?;
-            runtime.observer(&sandbox.id)?;
         }
         runtime.configure(settings);
-        if watchdog {
-            runtime.watch_docker()?;
+        if refresh {
+            runtime.refresh_sandboxes()?;
         }
         Ok(runtime)
     }
@@ -323,26 +315,19 @@ impl Runtime {
             anyhow::bail!(error);
         }
         self.controllers.lock().unwrap().remove(id);
-        if let Some(observer) = self.observers.lock().unwrap().remove(id) {
-            observer.stop();
-        }
-        self.catalog.save_setting(
-            &format!("monitor:{id}"),
-            &monitoring::Configuration::default(),
-        )?;
         Ok(())
     }
     pub fn configure_sandbox(&self, id: &SandboxId, spec: ComposeLaunchSpec) -> Result<()> {
         let _ = (id, spec);
         anyhow::bail!("Automatic project launch is inactive")
     }
-    fn watch_docker(self: &Arc<Self>) -> Result<()> {
+    fn refresh_sandboxes(self: &Arc<Self>) -> Result<()> {
         let weak = Arc::downgrade(self);
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
         self.operations.spawn_blocking(
             Scope::default(),
-            "Observe database state",
+            "Refresh database state",
             cancel,
             move |_| {
                 while !signal.load(Ordering::Acquire) {
@@ -362,15 +347,6 @@ impl Runtime {
             },
         )?;
         Ok(())
-    }
-    pub fn observer(&self, id: &SandboxId) -> Result<Arc<monitoring::Observer>> {
-        ensure!(!self.is_stopping(), "Application is shutting down");
-        self.catalog.sandbox(id)?;
-        let mut observers = self.observers.lock().unwrap();
-        Ok(observers
-            .entry(id.clone())
-            .or_insert_with(|| monitoring::Observer::new(self.catalog.clone(), id.clone()))
-            .clone())
     }
     pub fn backups(&self, id: &ProjectId) -> Result<Arc<Backups>> {
         let mut services = self.backups.lock().unwrap();
@@ -468,9 +444,6 @@ impl Runtime {
         let _gate = self.shutdown_gate.lock().unwrap();
         self.stopping.store(true, Ordering::Release);
         self.operations.stop();
-        for observer in self.observers.lock().unwrap().values() {
-            observer.join();
-        }
         self.operations.handle().block_on(self.operations.join());
         let controllers: Vec<_> = self.controllers.lock().unwrap().values().cloned().collect();
         let results = thread::scope(|scope| {
@@ -494,9 +467,6 @@ impl Runtime {
             .collect();
         ensure!(errors.is_empty(), "{}", errors.join("; "));
         sandbox_telemetry::logging::flush_if_initialized()?;
-        if let Some(watchdog) = self.watchdog.lock().unwrap().take() {
-            watchdog.disarm();
-        }
         Ok(())
     }
 }

@@ -14,8 +14,7 @@ use sandbox_platform::catalog::Catalog;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    process::{Child, ChildStdin, Command, Stdio},
+    io::Read,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -59,36 +58,6 @@ pub enum Action {
     Delete,
     Remove(RemovalApproval),
 }
-pub struct Watchdog {
-    input: Option<ChildStdin>,
-    child: Child,
-}
-impl Watchdog {
-    pub fn arm(owner: &str, docker: &Docker, session: &str) -> Result<Self> {
-        let mut child = Command::new(std::env::current_exe()?)
-            .args([
-                std::ffi::OsStr::new("--sandbox-watchdog"),
-                std::ffi::OsStr::new(owner),
-                docker.binary.as_os_str(),
-                std::ffi::OsStr::new(session),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Could not start sandbox lifecycle watchdog")?;
-        Ok(Self {
-            input: child.stdin.take(),
-            child,
-        })
-    }
-    pub fn disarm(mut self) {
-        if let Some(mut input) = self.input.take() {
-            let _ = input.write_all(b"clean");
-        }
-        let _ = self.child.wait();
-    }
-}
 pub struct Manager {
     pub store: Store,
     pub logs: Arc<ProcessLog>,
@@ -102,7 +71,6 @@ pub struct Manager {
     shutdown: AtomicBool,
     followers: Mutex<Vec<(Arc<AtomicBool>, thread::JoinHandle<()>)>>,
     followed: Mutex<Option<String>>,
-    watchdog: Mutex<Option<Watchdog>>,
     _lock: File,
     operations: Option<Arc<Operations>>,
     limit: Arc<RestoreLimit>,
@@ -156,7 +124,6 @@ impl Manager {
             shutdown: AtomicBool::new(false),
             followers: Mutex::new(vec![]),
             followed: Mutex::new(None),
-            watchdog: Mutex::new(None),
             _lock: lock,
             operations: Some(operations),
             limit,
@@ -166,9 +133,9 @@ impl Manager {
         Ok(manager)
     }
     pub fn open() -> Result<Arc<Self>> {
-        Self::at(crate::database::database_path()?, true)
+        Self::at(crate::database::database_path()?)
     }
-    pub fn at(database: std::path::PathBuf, watchdog: bool) -> Result<Arc<Self>> {
+    pub fn at(database: std::path::PathBuf) -> Result<Arc<Self>> {
         let store = Store::open(database)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -199,15 +166,11 @@ impl Manager {
             shutdown: AtomicBool::new(false),
             followers: Mutex::new(vec![]),
             followed: Mutex::new(None),
-            watchdog: Mutex::new(None),
             _lock: lock,
             operations: None,
             limit: RestoreLimit::new(2),
             scope: Scope::default(),
         });
-        if watchdog {
-            manager.arm_watchdog()?;
-        }
         manager.launch(Action::Refresh);
         Ok(manager)
     }
@@ -1225,21 +1188,7 @@ impl Manager {
         );
         self.stop_followers(); // DBs remain running; only subscriptions belong to the GUI.
         self.logs.flush();
-        self.disarm_watchdog();
         Ok(())
-    }
-    fn arm_watchdog(&self) -> Result<()> {
-        *self.watchdog.lock().unwrap() = Some(Watchdog::arm(
-            &self.store.owner,
-            &self.docker()?,
-            &self.session,
-        )?);
-        Ok(())
-    }
-    fn disarm_watchdog(&self) {
-        if let Some(watchdog) = self.watchdog.lock().unwrap().take() {
-            watchdog.disarm();
-        }
     }
     fn write_config(&self, instance: &Instance, archive: Option<&std::path::Path>) -> Result<()> {
         let directory = self.store.directory(instance)?;
@@ -1384,33 +1333,6 @@ impl<R: Read> Read for CountedReader<R> {
         }
         Ok(n)
     }
-}
-
-/// Runs before GPUI/logging initialization in a minimal child process. EOF is the
-/// ownership signal, so PID reuse cannot accidentally keep a crashed session alive.
-pub fn watchdog_mode() -> bool {
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.get(1).is_none_or(|arg| arg != "--sandbox-watchdog") {
-        return false;
-    }
-    if args.len() != 5 {
-        return true;
-    }
-    let owner = args[2].to_string_lossy();
-    if !crate::sandbox_store::valid_id(&owner) {
-        return true;
-    }
-    let mut input = String::new();
-    let _ = std::io::stdin().read_to_string(&mut input);
-    if input == "clean" {
-        return true;
-    }
-    let session = args[4].to_string_lossy();
-    if !crate::sandbox_store::valid_id(&session) {
-        return true;
-    }
-    // New watchdogs never stop active databases or external applications.
-    true
 }
 
 #[cfg(test)]
