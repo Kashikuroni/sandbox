@@ -76,7 +76,7 @@ impl Runtime {
         for project in catalog.projects()? {
             let manager = Manager::open(
                 catalog.clone(),
-                &project.id,
+                &project,
                 operations.clone(),
                 session.clone(),
                 Arc::new(Default::default()),
@@ -134,7 +134,7 @@ impl Runtime {
         );
         let manager = Manager::open(
             self.catalog.clone(),
-            &project.id,
+            project,
             self.operations.clone(),
             self.session.clone(),
             Arc::new(Default::default()),

@@ -73,7 +73,7 @@ pub struct Manager {
 impl Manager {
     pub fn open(
         catalog: Catalog,
-        project: &str,
+        project: &sandbox_core::Project,
         operations: Arc<Operations>,
         session: String,
         memory: Arc<sandbox_telemetry::process_log::Memory>,
@@ -85,12 +85,12 @@ impl Manager {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(locks.join(format!("manager-{project}.lock")))?;
+            .open(locks.join(format!("manager-{}.lock", project.id)))?;
         lock.try_lock()
             .context("Sandbox is already managed by another controller")?;
         let store = Store::open(catalog, project)?;
         let active = store.load()?.active;
-        let logs_directory = store.root.join("process-logs").join(project);
+        let logs_directory = store.root.join("process-logs").join(&project.id);
         fs::create_dir_all(&logs_directory)?;
         let logs = Arc::new(ProcessLog::new(
             logs_directory,

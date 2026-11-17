@@ -13,7 +13,7 @@ fn fixture() -> Result<(Arc<Manager>, std::path::PathBuf)> {
     let catalog = Catalog::open(root.join("application.sqlite3"))?;
     let manager = Manager::open(
         catalog,
-        DEFAULT_PROJECT_ID,
+        &sandbox_core::Project::default_project(),
         Operations::new(executor.handle().clone()),
         crate::docker::nonce()?,
         Arc::new(Default::default()),
@@ -47,7 +47,7 @@ fn compose_is_pinned_separated_labelled_and_contains_no_credentials() -> Result<
     let root = std::env::temp_dir().join(format!("sandbox-compose-{}", crate::docker::nonce()?));
     let store = Store::open(
         Catalog::open(root.join("application.sqlite3"))?,
-        DEFAULT_PROJECT_ID,
+        &sandbox_core::Project::default_project(),
     )?;
     let id = crate::docker::nonce()?;
     let instance = Instance {
@@ -109,7 +109,7 @@ fn compose_is_pinned_separated_labelled_and_contains_no_credentials() -> Result<
     assert_eq!(document["networks"]["default"]["name"], "stable-network");
     let reopened = Store::open(
         Catalog::open(root.join("application.sqlite3"))?,
-        DEFAULT_PROJECT_ID,
+        &sandbox_core::Project::default_project(),
     )?;
     assert_eq!(reopened.password, store.password);
     fs::remove_dir_all(root)?;
@@ -456,13 +456,19 @@ fn two_projects_restore_into_parallel_isolated_sandboxes() -> Result<()> {
     };
     let first = Manager::open(
         catalog.clone(),
-        DEFAULT_PROJECT_ID,
+        &sandbox_core::Project::default_project(),
         operations.clone(),
         crate::docker::nonce()?,
         memory.clone(),
     )?;
     wait(&first)?;
-    let second = Manager::open(catalog, "demo", operations, crate::docker::nonce()?, memory)?;
+    let demo = sandbox_core::Project {
+        id: "demo".into(),
+        name: "Demo".into(),
+        s3_prefix: "demo/".into(),
+        backups_dir: None,
+    };
+    let second = Manager::open(catalog, &demo, operations, crate::docker::nonce()?, memory)?;
     wait(&second)?;
     let _cleanup = ProjectCleanup {
         managers: vec![first.clone(), second.clone()],

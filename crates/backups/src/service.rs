@@ -20,7 +20,6 @@ use std::{
 pub struct Service {
     database: PathBuf,
     storage: Mutex<StorageConfig>,
-    pub cache: Cache,
     operations: Arc<Operations>,
     activity: Arc<AtomicUsize>,
     pub revision: AtomicU64,
@@ -45,7 +44,6 @@ impl Service {
         let storage = database::load_storage_at(&catalog.database)?.unwrap_or_default();
         crate::logging::register_credentials(&storage.access_key, &storage.secret_key);
         Ok(Arc::new(Self {
-            cache: Cache::for_database(catalog.database.clone())?,
             database: catalog.database,
             storage: Mutex::new(storage),
             operations,
@@ -54,6 +52,14 @@ impl Service {
             update: Mutex::new(std::collections::HashMap::new()),
             preparation: Mutex::new(()),
         }))
+    }
+    /// The project's cache: archives live in its chosen folder, or in the
+    /// application's backup directory when no folder is set.
+    pub fn cache_for(&self, project: &Project) -> Result<Cache> {
+        match &project.backups_dir {
+            Some(directory) => Ok(Cache::for_root(self.database.clone(), directory.clone())),
+            None => Cache::for_database(self.database.clone()),
+        }
     }
     pub fn storage(&self) -> StorageConfig {
         self.storage.lock().unwrap().clone()
@@ -134,9 +140,10 @@ impl Service {
         })?;
         let totals = [remote[0].size, remote[1].size];
         let progress = Arc::new(progress);
+        let cache = self.cache_for(project)?;
         loop {
             check()?;
-            if self.cache.load(&project.id)?.current(&storage, &remote) {
+            if cache.load(&project.id)?.current(&storage, &remote) {
                 return Ok(());
             }
             if self.update.lock().unwrap().get(&project.id).is_some() {
@@ -209,12 +216,12 @@ impl Service {
     }
     pub fn check_local(
         self: &Arc<Self>,
-        project: &str,
+        project: &Project,
         finished: impl FnOnce(std::result::Result<Snapshot, String>) + Send + 'static,
     ) -> Result<()> {
         let (_, activity) = self.reserve();
-        let cache = self.cache.clone();
-        let project = project.to_string();
+        let cache = self.cache_for(project)?;
+        let project = project.id.clone();
         self.operations.spawn_blocking(
             "Check local backups",
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -266,7 +273,7 @@ impl Service {
         drop(update);
         let release = Updating(self.clone(), project.id.clone());
         let (storage, activity) = self.reserve();
-        let cache = self.cache.clone();
+        let cache = self.cache_for(project)?;
         let id = project.id.clone();
         let action = control.clone();
         let registration=self.operations.spawn("Download backups",move |job|async move {
@@ -281,22 +288,22 @@ impl Service {
     }
     pub fn verify(
         self: &Arc<Self>,
-        project: &str,
+        project: &Project,
         progress: impl FnMut(Progress) + Send + 'static,
         finished: impl FnOnce(std::result::Result<Snapshot, DownloadError>) + Send + 'static,
     ) -> Result<UpdateControl> {
         let mut update = self.update.lock().unwrap();
         ensure!(
-            update.get(project).is_none(),
+            update.get(&project.id).is_none(),
             "A backup operation is already running"
         );
         let control = UpdateControl::new();
-        update.insert(project.to_string(), control.clone());
+        update.insert(project.id.clone(), control.clone());
         drop(update);
-        let release = Updating(self.clone(), project.to_string());
+        let release = Updating(self.clone(), project.id.clone());
         let (_, activity) = self.reserve();
-        let cache = self.cache.clone();
-        let id = project.to_string();
+        let cache = self.cache_for(project)?;
+        let id = project.id.clone();
         let action = control.clone();
         self.operations.spawn("Verify backups",move |job|async move {
             let _release=release;let _activity=activity;let mut cancel=job.cancellation();
@@ -311,23 +318,23 @@ impl Service {
     /// Copies a pair of local archives into the project's cache slot.
     pub fn import(
         self: &Arc<Self>,
-        project: &str,
+        project: &Project,
         files: [PathBuf; 2],
         progress: impl FnMut(Progress) + Send + 'static,
         finished: impl FnOnce(std::result::Result<Snapshot, DownloadError>) + Send + 'static,
     ) -> Result<UpdateControl> {
         let mut update = self.update.lock().unwrap();
         ensure!(
-            update.get(project).is_none(),
+            update.get(&project.id).is_none(),
             "A backup operation is already running"
         );
         let control = UpdateControl::new();
-        update.insert(project.to_string(), control.clone());
+        update.insert(project.id.clone(), control.clone());
         drop(update);
-        let release = Updating(self.clone(), project.to_string());
+        let release = Updating(self.clone(), project.id.clone());
         let (_, activity) = self.reserve();
-        let cache = self.cache.clone();
-        let id = project.to_string();
+        let cache = self.cache_for(project)?;
+        let id = project.id.clone();
         let action = control.clone();
         self.operations.spawn("Import backups",move |job|async move {
             let _release=release;let _activity=activity;let mut cancel=job.cancellation();

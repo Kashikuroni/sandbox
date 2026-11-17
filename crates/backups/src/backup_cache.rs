@@ -121,6 +121,21 @@ impl Cache {
             .join("backups");
         Ok(Self { root, database })
     }
+    /// A cache storing archives in a project-chosen folder instead of the
+    /// application's backup directory.
+    pub fn for_root(database: PathBuf, root: PathBuf) -> Self {
+        Self { root, database }
+    }
+    /// The manifest row's root key: the application's own directory keeps the
+    /// historical empty string; project folders record their path.
+    fn root_key(&self) -> String {
+        let application = self.database.parent().map(|parent| parent.join("backups"));
+        if application.as_ref() == Some(&self.root) {
+            String::new()
+        } else {
+            self.root.display().to_string()
+        }
+    }
     fn connection(&self) -> Result<Connection> {
         let db = Connection::open(&self.database)?;
         db.busy_timeout(std::time::Duration::from_secs(3))?;
@@ -173,18 +188,18 @@ impl Cache {
         Ok(pair)
     }
     fn store_pair(&self, project: &str, pair: &Pair) -> Result<()> {
-        self.connection()?.execute("INSERT INTO backup_pair(project_id,manifest) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET manifest=excluded.manifest", params![project, serde_json::to_string(pair)?])?;
+        self.connection()?.execute("INSERT INTO backup_pair(project_id,root,manifest) VALUES(?1,?2,?3) ON CONFLICT(project_id) DO UPDATE SET root=excluded.root,manifest=excluded.manifest", params![project, self.root_key(), serde_json::to_string(pair)?])?;
         Ok(())
     }
-    /// Every project's published generation. None when any manifest is unreadable, so
-    /// cleanup never deletes directories on uncertain state.
+    /// Published generations stored in this cache's root. None when any such manifest
+    /// is unreadable, so cleanup never deletes directories on uncertain state.
     fn current_generations(&self) -> Option<std::collections::HashSet<String>> {
         let manifests = self
             .connection()
             .ok()?
-            .prepare("SELECT manifest FROM backup_pair")
+            .prepare("SELECT manifest FROM backup_pair WHERE root=?1")
             .ok()?
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map(params![self.root_key()], |row| row.get::<_, String>(0))
             .ok()?
             .collect::<std::result::Result<Vec<_>, _>>()
             .ok()?;
@@ -270,18 +285,36 @@ impl Cache {
             directory,
         })
     }
-    /// Removes the project's published pair: the manifest row and its directory.
-    /// Exclusive locks guarantee no reader holds a lease on the files.
+    /// Removes the project's published pair: the manifest row and its directory. The
+    /// files are removed from the recorded root and from this cache's root, covering
+    /// projects whose folder was repointed after the pair was published. Exclusive
+    /// locks guarantee no reader holds a lease on the files.
     pub fn remove_pair(&self, project: &str) -> Result<()> {
         let _update = self.named_lock(".update.lock", false)?;
         let _lock = self.named_lock(".lock", false)?;
-        let pair = self.read_pair(project)?;
+        let row: Option<(String, String)> = self
+            .connection()?
+            .query_row(
+                "SELECT root,manifest FROM backup_pair WHERE project_id=?1",
+                [project],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         self.connection()?
             .execute("DELETE FROM backup_pair WHERE project_id=?1", [project])?;
-        if let Some(pair) = pair
-            && let Err(error) = fs::remove_dir_all(self.root.join(&pair.generation))
+        if let Some((recorded, manifest)) = row
+            && let Ok(pair) = serde_json::from_str::<Pair>(&manifest)
+            && owned_name(&pair.generation, "pair-")
         {
-            tracing::warn!(target:"app::storage",%error,"Could not remove a deleted project's backup files");
+            let mut roots = vec![self.root.display().to_string()];
+            if !recorded.is_empty() && !roots.contains(&recorded) {
+                roots.push(recorded);
+            }
+            for root in roots {
+                if let Err(error) = fs::remove_dir_all(Path::new(&root).join(&pair.generation)) {
+                    tracing::warn!(target:"app::storage",%error,"Could not remove a deleted project's backup files");
+                }
+            }
         }
         Ok(())
     }
@@ -1127,6 +1160,46 @@ mod tests {
         // The selected source files stay untouched.
         assert!(lease.pair.records[0].key.contains("clickhouse"));
         assert!(lease.pair.records[1].key.contains("mysql"));
+        fs::remove_dir_all(cache.database.parent().unwrap())?;
+        Ok(())
+    }
+    #[test]
+    fn project_folders_are_isolated_from_the_application_root() -> Result<()> {
+        let cache = cache("roots");
+        let config = StorageConfig::default();
+        let folder = cache
+            .database
+            .parent()
+            .unwrap()
+            .join("project-folder")
+            .join(format!("{}", SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        let external = Cache::for_root(cache.database.clone(), folder.clone());
+        let app = install(&cache, DEFAULT, &config)?.pair.unwrap();
+        let owned = install(&external, "demo", &config)?.pair.unwrap();
+        // Each cache resolves only its own pair.
+        assert_eq!(
+            cache.load(DEFAULT)?.pair.unwrap().generation,
+            app.generation
+        );
+        assert_eq!(
+            external.load("demo")?.pair.unwrap().generation,
+            owned.generation
+        );
+        // Application-root cleanup never touches the project folder and vice versa.
+        assert!(folder.join(&owned.generation).exists());
+        assert!(cache.root.join(&app.generation).exists());
+        // A stale pending set in the external root is swept by the external cache only.
+        let stale = folder.join(".pending-9-9-9");
+        fs::create_dir(&stale)?;
+        assert!(cache.load(DEFAULT).is_ok());
+        assert!(stale.exists());
+        assert!(external.load("demo").is_ok());
+        assert!(!stale.exists());
+        // Removing the external project deletes its row and its own files only.
+        external.remove_pair("demo")?;
+        assert!(external.read_pair("demo")?.is_none());
+        assert!(!folder.join(&owned.generation).exists());
+        assert!(cache.root.join(&app.generation).exists());
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
     }

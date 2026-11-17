@@ -94,7 +94,7 @@ impl BackupsView {
             }
         })
         .detach();
-        let cache = service.cache.clone();
+        let cache = service.cache_for(&Project::default_project()).ok();
         let local_error = None;
         let mut view = Self {
             config: service.storage(),
@@ -110,7 +110,7 @@ impl BackupsView {
                 error: None,
                 transfer: Transfer::Idle,
             }),
-            cache: Some(cache),
+            cache,
             local: Snapshot::default(),
             local_loading: false,
             local_error,
@@ -137,6 +137,7 @@ impl BackupsView {
     /// Switches the view to another project's cache slot and rechecks it.
     pub fn set_project(&mut self, project: &Project, cx: &mut Context<Self>) {
         self.project = project.clone();
+        self.cache = self.service.cache_for(project).ok();
         self.message = None;
         self.local_error = None;
         self.local = Snapshot::default();
@@ -147,7 +148,7 @@ impl BackupsView {
             row.transfer = Transfer::Idle;
             row.expanded = false;
         }
-        if !self.busy() {
+        if !self.busy() && self.cache.is_some() {
             self.check(cx);
         }
         cx.notify();
@@ -192,7 +193,7 @@ impl BackupsView {
         self.message = None;
         self.local_loading = true;
         let events = self.events.clone();
-        if let Err(error) = self.service.check_local(&self.project.id, move |result| {
+        if let Err(error) = self.service.check_local(&self.project, move |result| {
             let _ = events.send(Event::Local(result));
         }) {
             self.local_loading = false;
@@ -281,7 +282,7 @@ impl BackupsView {
         let events = self.events.clone();
         let finish = self.events.clone();
         match self.service.import(
-            &self.project.id,
+            &self.project,
             files,
             move |event| {
                 let _ = events.send(Event::Progress(event));
@@ -312,7 +313,7 @@ impl BackupsView {
         let events = self.events.clone();
         let finish = self.events.clone();
         match self.service.verify(
-            &self.project.id,
+            &self.project,
             move |event| {
                 let _ = events.send(Event::Progress(event));
             },

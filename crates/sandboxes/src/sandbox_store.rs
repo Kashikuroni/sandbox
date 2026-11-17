@@ -55,9 +55,11 @@ pub struct Store {
     pub root_password: String,
     /// The project whose state this store owns; instances and endpoints are isolated per project.
     pub project: String,
+    /// The project's own backup folder, when the user chose one.
+    pub backups_dir: Option<PathBuf>,
 }
 impl Store {
-    pub fn open(catalog: Catalog, project: &str) -> Result<Self> {
+    pub fn open(catalog: Catalog, project: &sandbox_core::Project) -> Result<Self> {
         let root = catalog.root.join("sandboxes");
         fs::create_dir_all(&root)?;
         #[cfg(unix)]
@@ -78,12 +80,19 @@ impl Store {
             owner: catalog.owner.clone(),
             password: catalog.password.clone(),
             root_password: catalog.root_password.clone(),
-            project: project.to_string(),
+            project: project.id.clone(),
+            backups_dir: project.backups_dir.clone(),
             catalog,
         })
     }
     pub fn cache(&self) -> Result<crate::backup_cache::Cache> {
-        crate::backup_cache::Cache::for_database(self.database.clone())
+        match &self.backups_dir {
+            Some(directory) => Ok(crate::backup_cache::Cache::for_root(
+                self.database.clone(),
+                directory.clone(),
+            )),
+            None => crate::backup_cache::Cache::for_database(self.database.clone()),
+        }
     }
     pub fn load(&self) -> Result<Saved> {
         let saved: Saved = self.catalog.project_state(&self.project)?;
@@ -146,7 +155,7 @@ pub fn service_file(directory: &Path, name: &str, body: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sandbox_core::DEFAULT_PROJECT_ID;
+    use sandbox_core::Project;
     #[test]
     fn state_roundtrips_through_the_catalog() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
@@ -154,7 +163,7 @@ mod tests {
             sandbox_platform::docker::nonce()?
         ));
         let catalog = Catalog::open(root.join("application.sqlite3"))?;
-        let store = Store::open(catalog.clone(), DEFAULT_PROJECT_ID)?;
+        let store = Store::open(catalog.clone(), &Project::default_project())?;
         assert_eq!(store.owner, catalog.owner);
         assert_eq!(store.root, catalog.root.join("sandboxes"));
         assert!(store.load()?.active.is_none());
