@@ -117,10 +117,6 @@ impl Catalog {
                 "INSERT OR IGNORE INTO installation VALUES(1,?1,?2,?3)",
                 params![identity.0, identity.1, identity.2],
             )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO project VALUES(?1,'Default','','')",
-                params![DEFAULT_PROJECT_ID],
-            )?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
         } else {
@@ -340,7 +336,8 @@ mod tests {
         assert!(!catalog.owner.is_empty());
         let state: serde_json::Value = catalog.project_state(DEFAULT_PROJECT_ID)?;
         assert_eq!(state, serde_json::Value::Null);
-        assert_eq!(catalog.projects()?, vec![Project::default_project()]);
+        // Fresh installations start with no projects; the user creates the first one.
+        assert!(catalog.projects()?.is_empty());
         assert_eq!(
             fs::read_dir(&root)?
                 .filter_map(|e| e.ok())
@@ -367,22 +364,6 @@ mod tests {
         catalog.save_setting("docker_connection", &serde_json::json!({"engine":"e"}))?;
         let value: serde_json::Value = catalog.setting("docker_connection")?;
         assert_eq!(value["engine"], "e");
-        catalog.save_project_state(
-            DEFAULT_PROJECT_ID,
-            &serde_json::json!({"active":{"id":"x"}}),
-        )?;
-        let state: serde_json::Value = catalog.project_state(DEFAULT_PROJECT_ID)?;
-        assert_eq!(state["active"]["id"], "x");
-        catalog.save_backup_manifest(DEFAULT_PROJECT_ID, r#"{"generation":"pair-1"}"#)?;
-        assert_eq!(
-            catalog.backup_manifest(DEFAULT_PROJECT_ID)?.as_deref(),
-            Some(r#"{"generation":"pair-1"}"#)
-        );
-        catalog.save_backup_manifest("demo", r#"{"generation":"pair-2"}"#)?;
-        assert_eq!(
-            catalog.backup_manifest("demo")?.as_deref(),
-            Some(r#"{"generation":"pair-2"}"#)
-        );
         catalog.save_project(&Project {
             id: "demo".into(),
             name: "Demo".into(),
@@ -390,11 +371,19 @@ mod tests {
             backups_dir: Some(PathBuf::from("/tmp/demo-backups")),
         })?;
         let projects = catalog.projects()?;
-        assert_eq!(projects.len(), 2);
-        assert_eq!(projects[1].s3_prefix, "demo/");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].s3_prefix, "demo/");
         assert_eq!(
-            projects[1].backups_dir,
+            projects[0].backups_dir,
             Some(PathBuf::from("/tmp/demo-backups"))
+        );
+        catalog.save_project_state("demo", &serde_json::json!({"active":{"id":"x"}}))?;
+        let state: serde_json::Value = catalog.project_state("demo")?;
+        assert_eq!(state["active"]["id"], "x");
+        catalog.save_backup_manifest("demo", r#"{"generation":"pair-1"}"#)?;
+        assert_eq!(
+            catalog.backup_manifest("demo")?.as_deref(),
+            Some(r#"{"generation":"pair-1"}"#)
         );
         catalog.save_project(&Project {
             id: "demo".into(),
@@ -402,12 +391,11 @@ mod tests {
             s3_prefix: "demo/".into(),
             backups_dir: Some(PathBuf::from("/tmp/demo-backups")),
         })?;
-        assert_eq!(catalog.projects()?[1].name, "Renamed");
+        assert_eq!(catalog.projects()?[0].name, "Renamed");
         assert!(catalog.delete_project("demo").is_ok());
         assert!(catalog.backup_manifest("demo")?.is_none());
-        assert_eq!(catalog.projects()?, vec![Project::default_project()]);
-        // No project is special anymore: the migrated default is deletable too.
-        assert!(catalog.delete_project(DEFAULT_PROJECT_ID).is_ok());
+        assert!(catalog.project_state::<serde_json::Value>("demo").is_ok());
+        // No project is special: everything can be deleted down to none.
         assert!(catalog.projects()?.is_empty());
         Ok(())
     }

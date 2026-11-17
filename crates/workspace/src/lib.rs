@@ -20,7 +20,7 @@ use gpui::{
 
 mod backups_view;
 use icons::{Assets, Icon};
-use sandbox_core::{DEFAULT_PROJECT_ID, Project, normalize_prefix, valid_project_id};
+use sandbox_core::{Project, normalize_prefix, valid_project_id};
 use settings::{Settings, SettingsModel};
 use text_input::TextInput;
 use theme::{Palette, ThemeMode};
@@ -197,7 +197,7 @@ impl Workspace {
                         {
                             workspace.deleting = None;
                             workspace.load_projects();
-                            workspace.select_project(DEFAULT_PROJECT_ID, cx);
+                            workspace.sync_project_views(cx);
                         }
                     })
                     .is_err()
@@ -207,6 +207,10 @@ impl Workspace {
             }
         })
         .detach();
+        let selected = projects
+            .first()
+            .map(|project| project.id.clone())
+            .unwrap_or_default();
         let mut workspace = Self {
             application,
             active_section: Section::Backups,
@@ -216,7 +220,7 @@ impl Workspace {
             settings_model,
             settings_window: None,
             projects,
-            selected: DEFAULT_PROJECT_ID.into(),
+            selected,
             deleting: None,
             project_form: None,
             project_confirm: false,
@@ -238,6 +242,9 @@ impl Workspace {
             && let Ok("sandbox") = std::env::var("SANDBOX_UI_PREVIEW_SCREEN").as_deref()
         {
             workspace.active_section = Section::Sandboxes;
+        }
+        if !workspace.projects.is_empty() {
+            workspace.sync_project_views(cx);
         }
         workspace
     }
@@ -313,6 +320,28 @@ impl Workspace {
         cx.notify();
     }
 
+    fn welcome(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_8()
+            .child(div().text_xl().child("Welcome to Sandbox"))
+            .child(div().max_w(px(480.)).text_sm().text_center().text_color(rgb(palette.text_muted)).child(
+                "Create a project to download database backups from S3 or import local archives. Backups can live in the application folder or in a project folder of your choice.",
+            ))
+            .child(text_button(
+                "welcome-new-project",
+                "Create project",
+                palette,
+                cx,
+                |v, window, cx| v.open_project_form(None, window, cx),
+            ))
+    }
+
     fn load_projects(&mut self) {
         match self.application.catalog.projects() {
             Ok(projects) => self.projects = projects,
@@ -326,7 +355,11 @@ impl Workspace {
             .iter()
             .any(|project| project.id == self.selected)
         {
-            self.selected = DEFAULT_PROJECT_ID.into();
+            self.selected = self
+                .projects
+                .first()
+                .map(|project| project.id.clone())
+                .unwrap_or_default();
         }
     }
 
@@ -445,9 +478,7 @@ impl Workspace {
                 let id = slug_from_name(&name);
                 if !valid_project_id(&id) {
                     fail("The name must contain latin letters or digits.".into(), cx);
-                } else if id == DEFAULT_PROJECT_ID
-                    || self.projects.iter().any(|project| project.id == id)
-                {
+                } else if self.projects.iter().any(|project| project.id == id) {
                     fail("A project with this name already exists.".into(), cx);
                 } else {
                     let project = Project {
@@ -486,11 +517,7 @@ impl Workspace {
     }
 
     fn request_delete_project(&mut self, cx: &mut Context<Self>) {
-        if self
-            .selected_project()
-            .as_ref()
-            .is_some_and(|project| project.id != DEFAULT_PROJECT_ID)
-        {
+        if self.selected_project().is_some() {
             self.project_confirm = true;
             cx.notify();
         }
@@ -678,7 +705,7 @@ impl Workspace {
                     .child("+ New project…"),
             )
             .when(
-                self.selected != DEFAULT_PROJECT_ID && self.deleting.is_none(),
+                !self.selected.is_empty() && self.deleting.is_none(),
                 |sidebar| {
                     sidebar.child(
                         div()
@@ -851,25 +878,33 @@ impl Render for Workspace {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .h(px(44.0))
-                                    .flex_shrink_0()
-                                    .px_4()
-                                    .border_b_1()
-                                    .border_color(rgb(palette.border))
-                                    .child(self.active_section.label()),
-                            )
-                            .when(self.active_section == Section::Backups, |content| {
-                                content.child(self.backups.clone())
+                            .when(!self.projects.is_empty(), |content| {
+                                content.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(44.0))
+                                        .flex_shrink_0()
+                                        .px_4()
+                                        .border_b_1()
+                                        .border_color(rgb(palette.border))
+                                        .child(self.active_section.label()),
+                                )
+                            })
+                            .when(self.projects.is_empty(), |content| {
+                                content.child(self.welcome(palette, cx))
                             })
                             .when(
-                                matches!(
-                                    self.active_section,
-                                    Section::Sandboxes | Section::Processes
-                                ),
+                                !self.projects.is_empty()
+                                    && self.active_section == Section::Backups,
+                                |content| content.child(self.backups.clone()),
+                            )
+                            .when(
+                                !self.projects.is_empty()
+                                    && matches!(
+                                        self.active_section,
+                                        Section::Sandboxes | Section::Processes
+                                    ),
                                 |content| content.child(self.sandbox.clone()),
                             ),
                     )

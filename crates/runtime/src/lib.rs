@@ -1,7 +1,7 @@
 //! Installation-scoped services. Windows only hold handles to this owner.
 use anyhow::{Context, Result, ensure};
 use sandbox_backups::service::Service as Backups;
-use sandbox_core::{DEFAULT_PROJECT_ID, Project, operations::Operations};
+use sandbox_core::{Project, operations::Operations};
 use sandbox_platform::{
     catalog::Catalog,
     database::database_path,
@@ -110,9 +110,9 @@ impl Runtime {
     pub fn backups(&self) -> Arc<Backups> {
         self.backups.clone()
     }
-    /// The implicit default project's manager; kept for single-project call sites.
+    /// The first project's manager, when any project exists.
     pub fn manager(&self) -> Option<Arc<Manager>> {
-        self.manager_for(DEFAULT_PROJECT_ID)
+        self.controllers.lock().unwrap().values().next().cloned()
     }
     pub fn manager_for(&self, project: &str) -> Option<Arc<Manager>> {
         self.controllers.lock().unwrap().get(project).cloned()
@@ -146,13 +146,8 @@ impl Runtime {
         tracing::info!(target:"app::sandbox", project=%project.id, "Project created");
         Ok(manager)
     }
-    /// Removes the project's Docker resources, cached pair and catalog rows. The
-    /// implicit default project is not deletable.
+    /// Removes the project's Docker resources, cached pair and catalog rows.
     pub fn delete_project(self: &Arc<Self>, project: &Project) -> Result<()> {
-        ensure!(
-            project.id != DEFAULT_PROJECT_ID,
-            "The default project cannot be deleted"
-        );
         let manager = self.manager_for(&project.id).context("Unknown project")?;
         ensure!(
             !manager.snapshot().busy,
@@ -160,8 +155,15 @@ impl Runtime {
         );
         let runtime = self.clone();
         let id = project.id.clone();
-        let cache =
-            sandbox_backups::backup_cache::Cache::for_database(self.catalog.database.clone())?;
+        let cache = match &project.backups_dir {
+            Some(directory) => sandbox_backups::backup_cache::Cache::for_root(
+                self.catalog.database.clone(),
+                directory.clone(),
+            ),
+            None => {
+                sandbox_backups::backup_cache::Cache::for_database(self.catalog.database.clone())?
+            }
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         self.operations
             .spawn_blocking("Delete project", cancel, move |job| {
@@ -343,7 +345,10 @@ mod docker_tests {
             &Settings::default(),
             false,
         )?;
-        let manager = app.manager().context("Default project manager")?;
+        // Fresh installations start without projects; create the one under test.
+        let manager = app
+            .create_project(&sandbox_core::Project::default_project())
+            .context("Project manager")?;
         let deadline = Instant::now() + Duration::from_secs(30);
         while manager.snapshot().busy {
             ensure!(Instant::now() < deadline, "Preflight timed out");
