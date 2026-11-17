@@ -1,7 +1,7 @@
 use super::*;
 use crate::backup_cache::Cache;
 use crate::{archive_check, backup_cache::Record, sandbox_store::valid_id};
-use sandbox_core::operations::Operations;
+use sandbox_core::{DEFAULT_PROJECT_ID, operations::Operations};
 use sandbox_platform::catalog::Catalog;
 use std::process::Stdio;
 
@@ -13,6 +13,7 @@ fn fixture() -> Result<(Arc<Manager>, std::path::PathBuf)> {
     let catalog = Catalog::open(root.join("application.sqlite3"))?;
     let manager = Manager::open(
         catalog,
+        DEFAULT_PROJECT_ID,
         Operations::new(executor.handle().clone()),
         crate::docker::nonce()?,
         Arc::new(Default::default()),
@@ -44,7 +45,10 @@ fn instance(manager: &Manager) -> Result<Instance> {
 #[test]
 fn compose_is_pinned_separated_labelled_and_contains_no_credentials() -> Result<()> {
     let root = std::env::temp_dir().join(format!("sandbox-compose-{}", crate::docker::nonce()?));
-    let store = Store::open(Catalog::open(root.join("application.sqlite3"))?)?;
+    let store = Store::open(
+        Catalog::open(root.join("application.sqlite3"))?,
+        DEFAULT_PROJECT_ID,
+    )?;
     let id = crate::docker::nonce()?;
     let instance = Instance {
         id: id.clone(),
@@ -103,13 +107,21 @@ fn compose_is_pinned_separated_labelled_and_contains_no_credentials() -> Result<
         "18123"
     );
     assert_eq!(document["networks"]["default"]["name"], "stable-network");
-    let reopened = Store::open(Catalog::open(root.join("application.sqlite3"))?)?;
+    let reopened = Store::open(
+        Catalog::open(root.join("application.sqlite3"))?,
+        DEFAULT_PROJECT_ID,
+    )?;
     assert_eq!(reopened.password, store.password);
     fs::remove_dir_all(root)?;
     Ok(())
 }
 
-fn prepare_backups(manager: &Manager, source: &Instance, root: &std::path::Path) -> Result<()> {
+fn prepare_backups(
+    manager: &Manager,
+    source: &Instance,
+    root: &std::path::Path,
+    generation: &str,
+) -> Result<()> {
     manager.pull()?;
     manager.write_config(source, None)?;
     manager.compose(source, &["create", "--pull", "never"])?;
@@ -128,7 +140,6 @@ fn prepare_backups(manager: &Manager, source: &Instance, root: &std::path::Path)
     manager.sql(source,true,"CREATE DATABASE fixture; CREATE TABLE fixture.numbers (id INT PRIMARY KEY); INSERT INTO fixture.numbers VALUES (1),(2),(3);")?;
     manager.sql(source,false,"CREATE DATABASE fixture; CREATE TABLE fixture.numbers (id UInt64) ENGINE=MergeTree ORDER BY id; INSERT INTO fixture.numbers VALUES (1),(2),(3); BACKUP DATABASE fixture TO Disk('backups','clickhouse.tar.zst');")?;
     let backups = root.join("backups");
-    let generation = "pair-123456-1-0";
     let directory = backups.join(generation);
     fs::create_dir_all(&directory)?;
     manager.docker.output(
@@ -224,7 +235,7 @@ fn prepare_backups(manager: &Manager, source: &Instance, root: &std::path::Path)
     manager
         .store
         .catalog
-        .save_backup_manifest(DEFAULT_PROJECT_ID, &serde_json::to_string(&pair)?)?;
+        .save_backup_manifest(&manager.store.project, &serde_json::to_string(&pair)?)?;
     manager.stop_followers();
     manager.remove_instance(source)?;
     Ok(())
@@ -277,7 +288,7 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
         instances: vec![source.clone()],
         root: root.clone(),
     };
-    prepare_backups(&manager, &source, &root)?;
+    prepare_backups(&manager, &source, &root, "pair-123456-1-0")?;
     let generation = "pair-123456-1-0";
     let directory = root.join("backups").join(generation);
     eprintln!("Fixtures prepared; restoring both databases");
@@ -388,5 +399,114 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
         "Unused stable network must be cleaned too"
     );
 
+    Ok(())
+}
+
+struct ProjectCleanup {
+    managers: Vec<Arc<Manager>>,
+    root: std::path::PathBuf,
+}
+impl Drop for ProjectCleanup {
+    fn drop(&mut self) {
+        for manager in &self.managers {
+            manager.cancel.store(true, Ordering::Release);
+        }
+        for manager in &self.managers {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while manager.snapshot().busy && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            manager.stop_followers();
+            manager.cancel.store(false, Ordering::Release);
+            let _ = manager.delete();
+            if let Ok(saved) = manager.store.load() {
+                for instance in saved
+                    .active
+                    .iter()
+                    .chain(saved.pending.iter())
+                    .chain(saved.retired.iter())
+                {
+                    let _ = manager.remove_instance(instance);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+#[test]
+#[ignore = "Creates isolated Docker fixtures, restores real physical backups twice, and removes its own resources"]
+fn two_projects_restore_into_parallel_isolated_sandboxes() -> Result<()> {
+    let root =
+        std::env::temp_dir().join(format!("sandbox-two-projects-{}", crate::docker::nonce()?));
+    fs::create_dir_all(&root)?;
+    let executor = Box::leak(Box::new(tokio::runtime::Runtime::new()?));
+    let catalog = Catalog::open(root.join("application.sqlite3"))?;
+    let operations = Operations::new(executor.handle().clone());
+    let memory: Arc<sandbox_telemetry::process_log::Memory> = Arc::new(Default::default());
+    let wait = |manager: &Arc<Manager>| -> Result<()> {
+        let started = Instant::now();
+        while manager.snapshot().busy {
+            ensure!(
+                started.elapsed() < Duration::from_secs(60),
+                "Preflight timed out"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    };
+    let first = Manager::open(
+        catalog.clone(),
+        DEFAULT_PROJECT_ID,
+        operations.clone(),
+        crate::docker::nonce()?,
+        memory.clone(),
+    )?;
+    wait(&first)?;
+    let second = Manager::open(catalog, "demo", operations, crate::docker::nonce()?, memory)?;
+    wait(&second)?;
+    let _cleanup = ProjectCleanup {
+        managers: vec![first.clone(), second.clone()],
+        root: root.clone(),
+    };
+    ensure!(
+        first.snapshot().docker_ready && second.snapshot().docker_ready,
+        "Docker preflight failed"
+    );
+    let source_a = instance(&first)?;
+    let source_b = instance(&second)?;
+    prepare_backups(&first, &source_a, &root, "pair-123456-1-0")?;
+    prepare_backups(&second, &source_b, &root, "pair-123456-2-0")?;
+    eprintln!("Fixtures prepared; restoring both projects");
+    first.restore()?;
+    second.restore()?;
+    let restored_a = first.snapshot().active.clone().unwrap();
+    let restored_b = second.snapshot().active.clone().unwrap();
+    assert_ne!(
+        restored_a.ports, restored_b.ports,
+        "parallel projects must not share endpoints"
+    );
+    let endpoint_a = first.store.load()?.endpoint.unwrap();
+    let endpoint_b = second.store.load()?.endpoint.unwrap();
+    assert_ne!(endpoint_a.network, endpoint_b.network);
+    for manager in [&first, &second] {
+        let instance = manager.snapshot().active.clone().unwrap();
+        assert_eq!(
+            manager
+                .sql(&instance, true, "SELECT SUM(id) FROM fixture.numbers;")?
+                .trim(),
+            "6"
+        );
+        assert_eq!(
+            manager
+                .sql(&instance, false, "SELECT sum(id) FROM fixture.numbers")?
+                .trim(),
+            "6"
+        );
+    }
+    // Each project's restore leases only its own pair.
+    let lease_a = Cache::for_database(first.store.database.clone())?.lease(DEFAULT_PROJECT_ID)?;
+    let lease_b = Cache::for_database(second.store.database.clone())?.lease("demo")?;
+    assert_ne!(lease_a.pair.generation, lease_b.pair.generation);
+    drop((lease_a, lease_b));
     Ok(())
 }

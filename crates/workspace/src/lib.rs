@@ -124,7 +124,7 @@ impl Workspace {
         let manager = application.manager();
         let backups = cx.new(|cx| backups_view::BackupsView::new(service, settings.theme, cx));
         let sandbox = cx.new(|cx| {
-            sandboxes_view::SandboxesView::new(application.clone(), Some(manager), &settings, cx)
+            sandboxes_view::SandboxesView::new(application.clone(), manager, &settings, cx)
         });
         cx.subscribe(
             &sandbox,

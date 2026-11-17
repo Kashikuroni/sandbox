@@ -1,6 +1,5 @@
 //! Persistent sandbox identity and generations; credentials stay out of Compose and env.
 use anyhow::{Result, ensure};
-use sandbox_core::DEFAULT_PROJECT_ID;
 use sandbox_platform::catalog::Catalog;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,9 +53,11 @@ pub struct Store {
     pub owner: String,
     pub password: String,
     pub root_password: String,
+    /// The project whose state this store owns; instances and endpoints are isolated per project.
+    pub project: String,
 }
 impl Store {
-    pub fn open(catalog: Catalog) -> Result<Self> {
+    pub fn open(catalog: Catalog, project: &str) -> Result<Self> {
         let root = catalog.root.join("sandboxes");
         fs::create_dir_all(&root)?;
         #[cfg(unix)]
@@ -77,6 +78,7 @@ impl Store {
             owner: catalog.owner.clone(),
             password: catalog.password.clone(),
             root_password: catalog.root_password.clone(),
+            project: project.to_string(),
             catalog,
         })
     }
@@ -84,12 +86,12 @@ impl Store {
         crate::backup_cache::Cache::for_database(self.database.clone())
     }
     pub fn load(&self) -> Result<Saved> {
-        let saved: Saved = self.catalog.project_state(DEFAULT_PROJECT_ID)?;
+        let saved: Saved = self.catalog.project_state(&self.project)?;
         self.validate_saved(&saved)?;
         Ok(saved)
     }
     pub fn save(&self, saved: &Saved) -> Result<()> {
-        self.catalog.save_project_state(DEFAULT_PROJECT_ID, saved)
+        self.catalog.save_project_state(&self.project, saved)
     }
     fn validate_saved(&self, saved: &Saved) -> Result<()> {
         for instance in saved
@@ -144,6 +146,7 @@ pub fn service_file(directory: &Path, name: &str, body: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandbox_core::DEFAULT_PROJECT_ID;
     #[test]
     fn state_roundtrips_through_the_catalog() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
@@ -151,7 +154,7 @@ mod tests {
             sandbox_platform::docker::nonce()?
         ));
         let catalog = Catalog::open(root.join("application.sqlite3"))?;
-        let store = Store::open(catalog.clone())?;
+        let store = Store::open(catalog.clone(), DEFAULT_PROJECT_ID)?;
         assert_eq!(store.owner, catalog.owner);
         assert_eq!(store.root, catalog.root.join("sandboxes"));
         assert!(store.load()?.active.is_none());

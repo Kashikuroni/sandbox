@@ -1,15 +1,16 @@
 //! Installation-scoped services. Windows only hold handles to this owner.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use sandbox_backups::service::Service as Backups;
-use sandbox_core::operations::Operations;
+use sandbox_core::{DEFAULT_PROJECT_ID, Project, operations::Operations};
 use sandbox_platform::{
     catalog::Catalog,
     database::database_path,
     docker::{self},
 };
-use sandbox_sandboxes::sandbox::Manager;
+use sandbox_sandboxes::sandbox::{Action, Manager};
 use sandbox_settings::settings::Settings;
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     path::PathBuf,
     sync::{
@@ -29,7 +30,8 @@ pub struct Runtime {
     pub catalog: Catalog,
     pub operations: Arc<Operations>,
     backups: Arc<Backups>,
-    controller: Arc<Manager>,
+    /// One manager per project; each owns isolated instances, endpoints and state.
+    controllers: Mutex<BTreeMap<String, Arc<Manager>>>,
     session: String,
     process_memory: Arc<sandbox_telemetry::process_log::Memory>,
     log_policy: Mutex<(usize, sandbox_core::LogSettings)>,
@@ -70,17 +72,22 @@ impl Runtime {
         let operations = Operations::new(handle);
         // Opening a backup service only registers secrets; it does not reread archives.
         let backups = Backups::new(catalog.clone(), operations.clone())?;
-        let controller = Manager::open(
-            catalog.clone(),
-            operations.clone(),
-            session.clone(),
-            Arc::new(Default::default()),
-        )?;
+        let mut controllers = BTreeMap::new();
+        for project in catalog.projects()? {
+            let manager = Manager::open(
+                catalog.clone(),
+                &project.id,
+                operations.clone(),
+                session.clone(),
+                Arc::new(Default::default()),
+            )?;
+            controllers.insert(project.id, manager);
+        }
         let runtime = Arc::new(Self {
             catalog,
             operations,
             backups,
-            controller,
+            controllers: Mutex::new(controllers),
             session,
             process_memory: Arc::new(Default::default()),
             log_policy: Mutex::new((settings.current_log_limit, settings.logging)),
@@ -91,7 +98,9 @@ impl Runtime {
             shutdown_gate: Mutex::new(()),
         });
         let (limit, policy) = *runtime.log_policy.lock().unwrap();
-        runtime.controller.logs.configure(limit, policy);
+        for manager in runtime.managers() {
+            manager.logs.configure(limit, policy);
+        }
         runtime.configure(settings);
         if refresh {
             runtime.refresh_sandboxes()?;
@@ -101,14 +110,78 @@ impl Runtime {
     pub fn backups(&self) -> Arc<Backups> {
         self.backups.clone()
     }
-    pub fn manager(&self) -> Arc<Manager> {
-        self.controller.clone()
+    /// The implicit default project's manager; kept for single-project call sites.
+    pub fn manager(&self) -> Option<Arc<Manager>> {
+        self.manager_for(DEFAULT_PROJECT_ID)
+    }
+    pub fn manager_for(&self, project: &str) -> Option<Arc<Manager>> {
+        self.controllers.lock().unwrap().get(project).cloned()
+    }
+    pub fn managers(&self) -> Vec<Arc<Manager>> {
+        self.controllers.lock().unwrap().values().cloned().collect()
     }
     pub fn session(&self) -> &str {
         &self.session
     }
     pub fn process_memory(&self) -> Arc<sandbox_telemetry::process_log::Memory> {
         self.process_memory.clone()
+    }
+    pub fn create_project(self: &Arc<Self>, project: &Project) -> Result<Arc<Manager>> {
+        self.catalog.save_project(project)?;
+        ensure!(
+            self.manager_for(&project.id).is_none(),
+            "Project is already open"
+        );
+        let manager = Manager::open(
+            self.catalog.clone(),
+            &project.id,
+            self.operations.clone(),
+            self.session.clone(),
+            Arc::new(Default::default()),
+        )?;
+        self.controllers
+            .lock()
+            .unwrap()
+            .insert(project.id.clone(), manager.clone());
+        tracing::info!(target:"app::sandbox", project=%project.id, "Project created");
+        Ok(manager)
+    }
+    /// Removes the project's Docker resources, cached pair and catalog rows. The
+    /// implicit default project is not deletable.
+    pub fn delete_project(self: &Arc<Self>, project: &Project) -> Result<()> {
+        ensure!(
+            project.id != DEFAULT_PROJECT_ID,
+            "The default project cannot be deleted"
+        );
+        let manager = self.manager_for(&project.id).context("Unknown project")?;
+        ensure!(
+            !manager.snapshot().busy,
+            "Wait for the project's current operation"
+        );
+        let runtime = self.clone();
+        let id = project.id.clone();
+        let cache =
+            sandbox_backups::backup_cache::Cache::for_database(self.catalog.database.clone())?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.operations
+            .spawn_blocking("Delete project", cancel, move |job| {
+                job.running();
+                manager.launch(Action::Delete);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+                while manager.snapshot().busy && std::time::Instant::now() < deadline {
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+                ensure!(!manager.snapshot().busy, "Project deletion timed out");
+                if let Some(error) = manager.snapshot().error {
+                    anyhow::bail!("Could not remove project databases: {error}");
+                }
+                cache.remove_pair(&id)?;
+                runtime.catalog.delete_project(&id)?;
+                runtime.controllers.lock().unwrap().remove(&id);
+                tracing::info!(target:"app::sandbox", project=%id, "Project deleted");
+                Ok(())
+            })?;
+        Ok(())
     }
     fn refresh_sandboxes(self: &Arc<Self>) -> Result<()> {
         let weak = Arc::downgrade(self);
@@ -118,9 +191,9 @@ impl Runtime {
             .spawn_blocking("Refresh database state", cancel, move |_| {
                 while !signal.load(Ordering::Acquire) {
                     if let Some(runtime) = weak.upgrade() {
-                        runtime
-                            .controller
-                            .launch(sandbox_sandboxes::sandbox::Action::Refresh);
+                        for manager in runtime.managers() {
+                            manager.launch(Action::Refresh);
+                        }
                     }
                     for _ in 0..50 {
                         if signal.load(Ordering::Acquire) {
@@ -135,13 +208,17 @@ impl Runtime {
     }
     pub fn configure(&self, settings: &Settings) {
         *self.log_policy.lock().unwrap() = (settings.current_log_limit, settings.logging);
-        self.controller
-            .logs
-            .configure(settings.current_log_limit, settings.logging);
+        for manager in self.managers() {
+            manager
+                .logs
+                .configure(settings.current_log_limit, settings.logging);
+        }
     }
     pub fn database_operation_running(&self) -> bool {
-        let state = self.controller.snapshot();
-        state.busy && state.lifecycle
+        self.managers().iter().any(|manager| {
+            let state = manager.snapshot();
+            state.busy && state.lifecycle
+        })
     }
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
@@ -189,7 +266,9 @@ impl Runtime {
         self.stopping.store(true, Ordering::Release);
         self.operations.stop();
         self.operations.handle().block_on(self.operations.join());
-        self.controller.shutdown_blocking()?;
+        for manager in self.managers() {
+            manager.shutdown_blocking()?;
+        }
         sandbox_telemetry::logging::flush_if_initialized()?;
         Ok(())
     }
@@ -264,7 +343,7 @@ mod docker_tests {
             &Settings::default(),
             false,
         )?;
-        let manager = app.manager();
+        let manager = app.manager().context("Default project manager")?;
         let deadline = Instant::now() + Duration::from_secs(30);
         while manager.snapshot().busy {
             ensure!(Instant::now() < deadline, "Preflight timed out");

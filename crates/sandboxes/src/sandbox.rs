@@ -6,7 +6,7 @@ use crate::{
     sandbox_store::{Instance, Store, service_file},
 };
 use anyhow::{Context, Result, ensure};
-use sandbox_core::{DEFAULT_PROJECT_ID, operations::Operations};
+use sandbox_core::operations::Operations;
 use sandbox_platform::catalog::Catalog;
 use serde_json::{Value, json};
 use std::{
@@ -73,6 +73,7 @@ pub struct Manager {
 impl Manager {
     pub fn open(
         catalog: Catalog,
+        project: &str,
         operations: Arc<Operations>,
         session: String,
         memory: Arc<sandbox_telemetry::process_log::Memory>,
@@ -84,13 +85,15 @@ impl Manager {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(locks.join("manager.lock"))?;
+            .open(locks.join(format!("manager-{project}.lock")))?;
         lock.try_lock()
             .context("Sandbox is already managed by another controller")?;
-        let store = Store::open(catalog)?;
+        let store = Store::open(catalog, project)?;
         let active = store.load()?.active;
+        let logs_directory = store.root.join("process-logs").join(project);
+        fs::create_dir_all(&logs_directory)?;
         let logs = Arc::new(ProcessLog::new(
-            store.root.join("process-logs"),
+            logs_directory,
             vec![store.password.clone(), store.root_password.clone()],
             memory,
         ));
@@ -484,7 +487,7 @@ impl Manager {
     }
     fn restore(&self) -> Result<()> {
         self.stage("Checking local backups…");
-        let lease = self.store.cache()?.lease(DEFAULT_PROJECT_ID)?;
+        let lease = self.store.cache()?.lease(&self.store.project)?;
         self.docker()?.check()?;
         self.pull()?;
         let mut saved = self.store.load()?;

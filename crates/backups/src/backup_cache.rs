@@ -270,6 +270,21 @@ impl Cache {
             directory,
         })
     }
+    /// Removes the project's published pair: the manifest row and its directory.
+    /// Exclusive locks guarantee no reader holds a lease on the files.
+    pub fn remove_pair(&self, project: &str) -> Result<()> {
+        let _update = self.named_lock(".update.lock", false)?;
+        let _lock = self.named_lock(".lock", false)?;
+        let pair = self.read_pair(project)?;
+        self.connection()?
+            .execute("DELETE FROM backup_pair WHERE project_id=?1", [project])?;
+        if let Some(pair) = pair
+            && let Err(error) = fs::remove_dir_all(self.root.join(&pair.generation))
+        {
+            tracing::warn!(target:"app::storage",%error,"Could not remove a deleted project's backup files");
+        }
+        Ok(())
+    }
     fn cleanup(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         let Some(keep) = self.current_generations() else {
@@ -1046,6 +1061,30 @@ mod tests {
             cache.load(DEFAULT)?.pair.unwrap().generation,
             first.generation
         );
+        fs::remove_dir_all(cache.database.parent().unwrap())?;
+        Ok(())
+    }
+    #[test]
+    fn remove_pair_deletes_only_that_project() -> Result<()> {
+        let cache = cache("remove-pair");
+        let config = StorageConfig::default();
+        let kept = install(&cache, DEFAULT, &config)?.pair.unwrap();
+        let removed = install(&cache, "demo", &config)?.pair.unwrap();
+        cache.remove_pair("demo")?;
+        assert!(cache.read_pair("demo")?.is_none());
+        assert!(!cache.root.join(&removed.generation).exists());
+        assert_eq!(
+            cache.load(DEFAULT)?.pair.unwrap().generation,
+            kept.generation
+        );
+        assert!(cache.root.join(&kept.generation).exists());
+        // A lease pins the pair: removal waits instead of deleting live files.
+        let lease = cache.lease(DEFAULT)?;
+        assert!(cache.remove_pair(DEFAULT).is_err());
+        drop(lease);
+        cache.remove_pair(DEFAULT)?;
+        assert!(cache.read_pair(DEFAULT)?.is_none());
+        assert!(!cache.root.join(&kept.generation).exists());
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
     }

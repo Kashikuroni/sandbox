@@ -6,7 +6,9 @@ use sandbox_sandboxes::sandbox::Action;
 impl Runtime {
     pub fn run_sandbox(self: &Arc<Self>, project: &Project, replace_databases: bool) -> Result<()> {
         anyhow::ensure!(!self.is_stopping(), "Application is shutting down");
-        let manager = self.manager();
+        let manager = self
+            .manager_for(&project.id)
+            .with_context(|| format!("Unknown project {}", project.id))?;
         let runtime = self.clone();
         let progress = manager.clone();
         let project = project.clone();
