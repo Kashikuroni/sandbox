@@ -6,7 +6,7 @@ use crate::{
     sandbox_store::{Instance, Store, service_file},
 };
 use anyhow::{Context, Result, ensure};
-use sandbox_core::operations::Operations;
+use sandbox_core::{DEFAULT_PROJECT_ID, operations::Operations};
 use sandbox_platform::catalog::Catalog;
 use serde_json::{Value, json};
 use std::{
@@ -484,7 +484,7 @@ impl Manager {
     }
     fn restore(&self) -> Result<()> {
         self.stage("Checking local backups…");
-        let lease = self.store.cache()?.lease()?;
+        let lease = self.store.cache()?.lease(DEFAULT_PROJECT_ID)?;
         self.docker()?.check()?;
         self.pull()?;
         let mut saved = self.store.load()?;

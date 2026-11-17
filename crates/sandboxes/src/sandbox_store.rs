@@ -1,5 +1,6 @@
 //! Persistent sandbox identity and generations; credentials stay out of Compose and env.
 use anyhow::{Result, ensure};
+use sandbox_core::DEFAULT_PROJECT_ID;
 use sandbox_platform::catalog::Catalog;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -83,12 +84,12 @@ impl Store {
         crate::backup_cache::Cache::for_database(self.database.clone())
     }
     pub fn load(&self) -> Result<Saved> {
-        let saved: Saved = self.catalog.sandbox_state()?;
+        let saved: Saved = self.catalog.project_state(DEFAULT_PROJECT_ID)?;
         self.validate_saved(&saved)?;
         Ok(saved)
     }
     pub fn save(&self, saved: &Saved) -> Result<()> {
-        self.catalog.save_sandbox_state(saved)
+        self.catalog.save_project_state(DEFAULT_PROJECT_ID, saved)
     }
     fn validate_saved(&self, saved: &Saved) -> Result<()> {
         for instance in saved
@@ -176,7 +177,7 @@ mod tests {
         let raw = rusqlite::Connection::open(store.database.clone())?;
         let manifest: Option<String> = raw
             .query_row(
-                "SELECT json FROM settings WHERE key='sandbox_state'",
+                "SELECT state FROM project_state WHERE project_id='default'",
                 [],
                 |r| r.get(0),
             )

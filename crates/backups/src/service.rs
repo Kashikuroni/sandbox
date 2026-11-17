@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use sandbox_core::{
-    StorageConfig,
+    DEFAULT_PROJECT_ID, StorageConfig,
     operations::{Operation, Operations},
 };
 use sandbox_platform::{catalog::Catalog, database};
@@ -131,7 +131,11 @@ impl Service {
         let progress = Arc::new(progress);
         loop {
             check()?;
-            if self.cache.load()?.current(&storage, &remote) {
+            if self
+                .cache
+                .load(DEFAULT_PROJECT_ID)?
+                .current(&storage, &remote)
+            {
                 return Ok(());
             }
             if self.update.lock().unwrap().is_some() {
@@ -213,7 +217,7 @@ impl Service {
             move |job| {
                 let _activity = activity;
                 job.running();
-                let result = cache.load().map_err(|e| format!("{e:#}"));
+                let result = cache.load(DEFAULT_PROJECT_ID).map_err(|e| format!("{e:#}"));
                 let outcome = result
                     .as_ref()
                     .map(|_| ())
@@ -258,7 +262,7 @@ impl Service {
         let registration=self.operations.spawn("Download backups",move |job|async move {
             let _release=release;let _activity=activity;
             let mut cancel=job.cancellation();if job.flag.load(Ordering::Acquire){action.cancel();}
-            let work=backup_cache::update(cache,storage,remote,action.clone(),progress);tokio::pin!(work);
+            let work=backup_cache::update(cache,DEFAULT_PROJECT_ID,storage,remote,action.clone(),progress);tokio::pin!(work);
             let result=tokio::select!{biased;_=cancel.changed()=>{action.cancel();work.await},result=&mut work=>result};
             complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
         });
@@ -282,7 +286,7 @@ impl Service {
         self.operations.spawn("Verify backups",move |job|async move {
             let _release=release;let _activity=activity;let mut cancel=job.cancellation();
             if job.flag.load(Ordering::Acquire){action.cancel();}
-            let check=action.clone();let mut worker=tokio::task::spawn_blocking(move ||backup_cache::verify_local(cache,check,progress));
+            let check=action.clone();let mut worker=tokio::task::spawn_blocking(move ||backup_cache::verify_local(cache,DEFAULT_PROJECT_ID,check,progress));
             let joined=tokio::select!{biased;_=cancel.changed()=>{action.cancel();worker.await},result=&mut worker=>result};
             let result=joined.unwrap_or_else(|error|Err(DownloadError::Failed(error.to_string())));
             complete(&job,&result);let outcome=outcome(&result);finished(result);outcome

@@ -116,7 +116,7 @@ impl Cache {
     fn connection(&self) -> Result<Connection> {
         let db = Connection::open(&self.database)?;
         db.busy_timeout(std::time::Duration::from_secs(3))?;
-        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS backup_pair (id INTEGER PRIMARY KEY CHECK(id=1), manifest TEXT NOT NULL);")?;
+        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS backup_pair (project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);")?;
         Ok(db)
     }
     fn lock(&self) -> Result<File> {
@@ -143,12 +143,14 @@ impl Cache {
         .context("Backups are in use by another operation or application instance")?;
         Ok(file)
     }
-    fn read_pair(&self) -> Result<Option<Pair>> {
+    fn read_pair(&self, project: &str) -> Result<Option<Pair>> {
         let json: Option<String> = self
             .connection()?
-            .query_row("SELECT manifest FROM backup_pair WHERE id=1", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT manifest FROM backup_pair WHERE project_id=?1",
+                [project],
+                |row| row.get(0),
+            )
             .optional()?;
         let pair: Option<Pair> = json
             .map(|json| serde_json::from_str(&json))
@@ -162,13 +164,35 @@ impl Cache {
         }
         Ok(pair)
     }
-    fn store_pair(&self, pair: &Pair) -> Result<()> {
-        self.connection()?.execute("INSERT INTO backup_pair(id,manifest) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest", params![serde_json::to_string(pair)?])?;
+    fn store_pair(&self, project: &str, pair: &Pair) -> Result<()> {
+        self.connection()?.execute("INSERT INTO backup_pair(project_id,manifest) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET manifest=excluded.manifest", params![project, serde_json::to_string(pair)?])?;
         Ok(())
     }
-    pub fn load(&self) -> Result<Snapshot> {
+    /// Every project's published generation. None when any manifest is unreadable, so
+    /// cleanup never deletes directories on uncertain state.
+    fn current_generations(&self) -> Option<std::collections::HashSet<String>> {
+        let manifests = self
+            .connection()
+            .ok()?
+            .prepare("SELECT manifest FROM backup_pair")
+            .ok()?
+            .query_map([], |row| row.get::<_, String>(0))
+            .ok()?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        let mut keep = std::collections::HashSet::new();
+        for manifest in manifests {
+            let pair: Pair = serde_json::from_str(&manifest).ok()?;
+            if !owned_name(&pair.generation, "pair-") {
+                return None;
+            }
+            keep.insert(pair.generation);
+        }
+        Some(keep)
+    }
+    pub fn load(&self, project: &str) -> Result<Snapshot> {
         let _lock = self.named_lock(".lock", true)?;
-        let mut pair = self.read_pair()?;
+        let mut pair = self.read_pair(project)?;
         let mut valid = [false; 2];
         let mut migrated = false;
         if let Some(pair) = &mut pair {
@@ -188,7 +212,7 @@ impl Cache {
                 }
             }
             if migrated {
-                self.store_pair(pair)?;
+                self.store_pair(project, pair)?;
             }
         }
         let warnings = {
@@ -197,8 +221,7 @@ impl Cache {
                 self.named_lock(".update.lock", false),
                 self.named_lock(".lock", false),
             ) {
-                let current = self.read_pair()?;
-                self.cleanup(current.as_ref().map(|pair| pair.generation.as_str()))
+                self.cleanup()
             } else {
                 Vec::new()
             }
@@ -209,9 +232,11 @@ impl Cache {
             warnings,
         })
     }
-    pub fn lease(&self) -> Result<BackupLease> {
+    pub fn lease(&self, project: &str) -> Result<BackupLease> {
         let lock = self.named_lock(".lock", true)?;
-        let pair = self.read_pair()?.context("Download both backups first")?;
+        let pair = self
+            .read_pair(project)?
+            .context("Download both backups first")?;
         let directory = self.root.join(&pair.generation);
         ensure!(
             fs::symlink_metadata(&directory)?.file_type().is_dir(),
@@ -237,13 +262,17 @@ impl Cache {
             directory,
         })
     }
-    fn cleanup(&self, keep: Option<&str>) -> Vec<String> {
+    fn cleanup(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        let Some(keep) = self.current_generations() else {
+            tracing::warn!(target:"app::storage","Skipped backup cleanup: a manifest is unreadable");
+            return warnings;
+        };
         let result = (|| -> Result<()> {
             for entry in fs::read_dir(&self.root)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if Some(name.as_str()) != keep
+                if !keep.contains(name.as_str())
                     && (owned_name(&name, "pair-") || owned_name(&name, ".pending-"))
                     && entry.file_type()?.is_dir()
                     && let Err(error) = fs::remove_dir_all(entry.path())
@@ -258,9 +287,9 @@ impl Cache {
         }
         warnings
     }
-    fn begin(&self) -> Result<Pending> {
+    fn begin(&self, project: &str) -> Result<Pending> {
         let lock = self.named_lock(".update.lock", false)?;
-        self.read_pair()?; // A corrupt pointer must never trigger destructive cleanup.
+        self.read_pair(project)?; // A corrupt pointer must never trigger destructive cleanup.
         let id = format!(
             "{}-{}-{}",
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
@@ -271,6 +300,7 @@ impl Cache {
         fs::create_dir(&directory)?;
         Ok(Pending {
             cache: self.clone(),
+            project: project.to_string(),
             directory,
             generation: format!("pair-{id}"),
             _lock: lock,
@@ -295,6 +325,7 @@ fn owned_name(name: &str, prefix: &str) -> bool {
 }
 struct Pending {
     cache: Cache,
+    project: String,
     directory: PathBuf,
     generation: String,
     _lock: File,
@@ -316,9 +347,9 @@ impl Pending {
         fs::rename(&self.directory, &ready)?;
         self.directory = ready;
         sync_directory(&self.cache.root)?;
-        self.cache.store_pair(&pair)?;
+        self.cache.store_pair(&self.project, &pair)?;
         self.published = true;
-        let warnings = self.cache.cleanup(Some(&pair.generation));
+        let warnings = self.cache.cleanup();
         Ok(Snapshot {
             pair: Some(pair),
             valid: [true; 2],
@@ -336,7 +367,7 @@ impl Drop for Pending {
             .file_name()
             .is_some_and(|name| name == self.generation.as_str())
         {
-            match self.cache.read_pair() {
+            match self.cache.read_pair(&self.project) {
                 Ok(Some(pair)) if pair.generation == self.generation => return,
                 Err(error) => {
                     tracing::warn!(target:"app::storage",%error,"Retaining backup files because publication state is uncertain");
@@ -414,14 +445,16 @@ pub enum Progress {
 }
 pub async fn update(
     cache: Cache,
+    project: &str,
     config: StorageConfig,
     remote: [Backup; 2],
     control: UpdateControl,
     mut progress: impl FnMut(Progress) + Send,
 ) -> std::result::Result<Snapshot, DownloadError> {
     let cancel = control.sender.subscribe();
+    let project = project.to_string();
     let result = async {
-        let pending = tokio::task::spawn_blocking(move || cache.begin()).await??;
+        let pending = tokio::task::spawn_blocking(move || cache.begin(&project)).await??;
         let client = config.client().await?;
         let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let verifier = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -558,13 +591,16 @@ pub async fn update(
 // Read-only archive checks; only verification metadata is updated after completion.
 pub fn verify_local(
     cache: Cache,
+    project: &str,
     control: UpdateControl,
     mut progress: impl FnMut(Progress),
 ) -> std::result::Result<Snapshot, DownloadError> {
     let cancel = control.sender.subscribe();
     let result = (|| -> Result<Snapshot> {
         let _lock = cache.lock()?;
-        let mut pair = cache.read_pair()?.context("No local backups to verify")?;
+        let mut pair = cache
+            .read_pair(project)?
+            .context("No local backups to verify")?;
         let directory = cache.root.join(&pair.generation);
         ensure!(
             fs::symlink_metadata(&directory)?.file_type().is_dir(),
@@ -604,7 +640,7 @@ pub fn verify_local(
         }
         control.begin_publish()?;
         progress(Progress::Publishing);
-        cache.store_pair(&pair)?;
+        cache.store_pair(project, &pair)?;
         Ok(Snapshot {
             pair: Some(pair),
             valid,
@@ -624,6 +660,7 @@ pub fn verify_local(
 mod tests {
     use super::*;
     use crate::archive_check::fixtures;
+    const DEFAULT: &str = "default";
     fn cache(label: &str) -> Cache {
         let directory = std::env::temp_dir().join(format!(
             "sandbox-cache-{label}-{}-{}",
@@ -635,8 +672,8 @@ mod tests {
             database: directory.join("application.sqlite3"),
         }
     }
-    fn install(cache: &Cache, config: &StorageConfig) -> Result<Snapshot> {
-        let pending = cache.begin()?;
+    fn install(cache: &Cache, project: &str, config: &StorageConfig) -> Result<Snapshot> {
+        let pending = cache.begin(project)?;
         let mut records = Vec::new();
         let (_, cancel) = watch::channel(false);
         for (index, name) in FILES.iter().enumerate() {
@@ -668,21 +705,24 @@ mod tests {
     fn abandoned_updates_recover_and_corrupt_local_files_require_download() -> Result<()> {
         let cache = cache("recovery");
         let config = StorageConfig::default();
-        let old = install(&cache, &config)?.pair.unwrap();
+        let old = install(&cache, DEFAULT, &config)?.pair.unwrap();
         {
-            let pending = cache.begin()?;
+            let pending = cache.begin(DEFAULT)?;
             fs::write(pending.directory.join(FILES[0]), b"partial")?;
         }
-        assert_eq!(cache.load()?.pair.unwrap().generation, old.generation);
+        assert_eq!(
+            cache.load(DEFAULT)?.pair.unwrap().generation,
+            old.generation
+        );
         let stale = cache.root.join(".pending-123-4-5");
         fs::create_dir(&stale)?;
-        assert!(!cache.load()?.missing());
+        assert!(!cache.load(DEFAULT)?.missing());
         assert!(!stale.exists());
         let path = cache.root.join(&old.generation).join(FILES[1]);
         let mut data = fs::read(&path)?;
         data[5] ^= 1;
         fs::write(&path, data)?;
-        let snapshot = cache.load()?;
+        let snapshot = cache.load(DEFAULT)?;
         assert!(snapshot.valid[0]);
         assert!(!snapshot.valid[1]);
         assert!(snapshot.missing());
@@ -693,7 +733,9 @@ mod tests {
     #[test]
     fn quick_check_uses_metadata_and_explicit_verification_persists_corruption() -> Result<()> {
         let cache = cache("quick-check");
-        let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
+        let pair = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap();
         let path = cache.root.join(&pair.generation).join(FILES[0]);
         let modified = fs::metadata(&path)?.modified()?;
         let mut bytes = fs::read(&path)?;
@@ -701,9 +743,9 @@ mod tests {
         fs::write(&path, bytes)?;
         // Same size and mtime intentionally evade stat checks: load must not hash.
         File::open(&path)?.set_times(fs::FileTimes::new().set_modified(modified))?;
-        assert!(!cache.load()?.missing());
+        assert!(!cache.load(DEFAULT)?.missing());
         let mut checked = Vec::new();
-        let snapshot = verify_local(cache.clone(), UpdateControl::new(), |event| {
+        let snapshot = verify_local(cache.clone(), DEFAULT, UpdateControl::new(), |event| {
             if let Progress::Verifying(index) = event {
                 checked.push(index);
             }
@@ -716,7 +758,7 @@ mod tests {
                 .verification_error
                 .is_some()
         );
-        assert_eq!(cache.load()?.valid, [false, true]);
+        assert_eq!(cache.load(DEFAULT)?.valid, [false, true]);
         assert!(path.exists()); // Verification never removes local files.
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
@@ -725,13 +767,15 @@ mod tests {
     #[test]
     fn changed_mtime_requires_verification_and_success_refreshes_the_baseline() -> Result<()> {
         let cache = cache("mtime");
-        let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
+        let pair = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap();
         let path = cache.root.join(&pair.generation).join(FILES[1]);
         let modified = fs::metadata(&path)?.modified()? + std::time::Duration::from_secs(2);
         File::open(&path)?.set_times(fs::FileTimes::new().set_modified(modified))?;
-        assert_eq!(cache.load()?.valid, [true, false]);
+        assert_eq!(cache.load(DEFAULT)?.valid, [true, false]);
         let mut progress = [0; 2];
-        let snapshot = verify_local(cache.clone(), UpdateControl::new(), |event| {
+        let snapshot = verify_local(cache.clone(), DEFAULT, UpdateControl::new(), |event| {
             if let Progress::VerificationBytes(index, bytes, total) = event {
                 assert!(bytes <= total);
                 assert!(bytes >= progress[index]);
@@ -741,7 +785,7 @@ mod tests {
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         assert!(!snapshot.missing());
         assert_eq!(progress, pair.records.map(|record| record.size));
-        assert!(!cache.load()?.missing());
+        assert!(!cache.load(DEFAULT)?.missing());
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
     }
@@ -749,19 +793,21 @@ mod tests {
     #[test]
     fn legacy_manifest_gains_a_metadata_baseline_without_losing_source_identity() -> Result<()> {
         let cache = cache("legacy-metadata");
-        let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
+        let pair = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap();
         let mut legacy = serde_json::to_value(&pair)?;
         for record in legacy["records"].as_array_mut().unwrap() {
             record.as_object_mut().unwrap().remove("local_modified");
             record.as_object_mut().unwrap().remove("verification_error");
         }
         cache.connection()?.execute(
-            "UPDATE backup_pair SET manifest=?1",
+            "UPDATE backup_pair SET manifest=?1 WHERE project_id='default'",
             params![legacy.to_string()],
         )?;
-        let snapshot = cache.load()?;
+        let snapshot = cache.load(DEFAULT)?;
         assert!(!snapshot.missing());
-        let migrated = cache.read_pair()?.unwrap();
+        let migrated = cache.read_pair(DEFAULT)?.unwrap();
         assert_eq!(migrated.generation, pair.generation);
         for (index, record) in migrated.records.iter().enumerate() {
             assert!(record.local_modified.is_some());
@@ -775,18 +821,20 @@ mod tests {
     #[test]
     fn cancelled_manual_verification_preserves_manifest_and_files() -> Result<()> {
         let cache = cache("verify-cancel");
-        let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
-        let before = serde_json::to_value(&cache.read_pair()?)?;
+        let pair = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap();
+        let before = serde_json::to_value(&cache.read_pair(DEFAULT)?)?;
         let control = UpdateControl::new();
         let action = control.clone();
-        let result = verify_local(cache.clone(), control, |event| {
+        let result = verify_local(cache.clone(), DEFAULT, control, |event| {
             if matches!(event, Progress::Verified(0)) {
                 assert!(action.cancel());
             }
         });
         assert!(matches!(result, Err(DownloadError::Cancelled)));
-        assert_eq!(serde_json::to_value(cache.read_pair()?)?, before);
-        assert!(!cache.load()?.missing());
+        assert_eq!(serde_json::to_value(cache.read_pair(DEFAULT)?)?, before);
+        assert!(!cache.load(DEFAULT)?.missing());
         assert!(cache.root.join(pair.generation).join(FILES[0]).exists());
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
@@ -794,23 +842,57 @@ mod tests {
     #[test]
     fn restore_lease_pins_the_pair_and_rejects_changed_files() -> Result<()> {
         let cache = cache("restore-lease");
-        let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
-        let lease = cache.lease()?;
+        let pair = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap();
+        let lease = cache.lease(DEFAULT)?;
         assert_eq!(lease.pair.generation, pair.generation);
-        let pending = cache.begin()?;
+        let pending = cache.begin(DEFAULT)?;
         assert!(
             cache.lock().is_err(),
             "publication must wait for the pinned reader"
         );
         assert!(
-            !cache.load()?.missing(),
+            !cache.load(DEFAULT)?.missing(),
             "readers keep working during an update"
         );
         drop(pending);
         drop(lease);
         let path = cache.root.join(pair.generation).join(FILES[0]);
         fs::write(&path, b"changed")?;
-        assert!(cache.lease().is_err());
+        assert!(cache.lease(DEFAULT).is_err());
+        fs::remove_dir_all(cache.database.parent().unwrap())?;
+        Ok(())
+    }
+    #[test]
+    fn projects_keep_their_own_pairs() -> Result<()> {
+        let cache = cache("multi-project");
+        let config = StorageConfig::default();
+        let first = install(&cache, DEFAULT, &config)?.pair.unwrap();
+        let second = install(&cache, "demo", &config)?.pair.unwrap();
+        assert_ne!(first.generation, second.generation);
+        assert!(cache.root.join(&first.generation).exists());
+        assert!(cache.root.join(&second.generation).exists());
+        assert_eq!(
+            cache.load(DEFAULT)?.pair.unwrap().generation,
+            first.generation
+        );
+        assert_eq!(
+            cache.load("demo")?.pair.unwrap().generation,
+            second.generation
+        );
+        // Publishing a new generation for one project must not touch the other's files.
+        let third = install(&cache, "demo", &config)?.pair.unwrap();
+        assert!(!cache.root.join(&second.generation).exists());
+        assert!(cache.root.join(&first.generation).exists());
+        assert_eq!(
+            cache.load("demo")?.pair.unwrap().generation,
+            third.generation
+        );
+        assert_eq!(
+            cache.load(DEFAULT)?.pair.unwrap().generation,
+            first.generation
+        );
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
     }
@@ -818,14 +900,16 @@ mod tests {
     fn readers_share_archives_and_block_only_publication_and_cleanup() -> Result<()> {
         let legacy = cache("shared-readers");
         let cache = legacy;
-        let pair = install(&cache, &StorageConfig::default())?.pair.unwrap();
-        let first = cache.lease()?;
-        let second = cache.lease()?;
-        assert!(!cache.load()?.missing());
-        let pending = cache.begin()?;
+        let pair = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap();
+        let first = cache.lease(DEFAULT)?;
+        let second = cache.lease(DEFAULT)?;
+        assert!(!cache.load(DEFAULT)?.missing());
+        let pending = cache.begin(DEFAULT)?;
         assert!(cache.lock().is_err());
-        assert!(cache.begin().is_err());
-        assert!(!cache.load()?.missing());
+        assert!(cache.begin(DEFAULT).is_err());
+        assert!(!cache.load(DEFAULT)?.missing());
         drop(first);
         assert!(cache.lock().is_err());
         drop(second);
@@ -838,15 +922,18 @@ mod tests {
     #[test]
     fn lock_and_invalid_manifest_never_delete_current_files() -> Result<()> {
         let cache = cache("lock");
-        let old = install(&cache, &StorageConfig::default())?.pair.unwrap();
+        let old = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap();
         {
-            let _pending = cache.begin()?;
-            assert!(!cache.load()?.missing());
+            let _pending = cache.begin(DEFAULT)?;
+            assert!(!cache.load(DEFAULT)?.missing());
         }
-        cache
-            .connection()?
-            .execute("UPDATE backup_pair SET manifest='invalid'", [])?;
-        assert!(cache.load().is_err());
+        cache.connection()?.execute(
+            "UPDATE backup_pair SET manifest='invalid' WHERE project_id='default'",
+            [],
+        )?;
+        assert!(cache.load(DEFAULT).is_err());
         assert!(cache.root.join(old.generation).exists());
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
@@ -855,10 +942,10 @@ mod tests {
     fn sqlite_failure_preserves_the_previous_generation() -> Result<()> {
         let cache = cache("sqlite-failure");
         let config = StorageConfig::default();
-        let old = install(&cache, &config)?.pair.unwrap();
+        let old = install(&cache, DEFAULT, &config)?.pair.unwrap();
         cache.connection()?.execute_batch("CREATE TRIGGER fail_publish BEFORE UPDATE ON backup_pair BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;")?;
-        assert!(install(&cache, &config).is_err());
-        let snapshot = cache.load()?;
+        assert!(install(&cache, DEFAULT, &config).is_err());
+        let snapshot = cache.load(DEFAULT)?;
         assert!(!snapshot.missing());
         assert_eq!(snapshot.pair.unwrap().generation, old.generation);
         fs::remove_dir_all(cache.database.parent().unwrap())?;
@@ -892,7 +979,7 @@ mod tests {
     fn freshness_compares_both_records_and_storage_origin() -> Result<()> {
         let cache = cache("freshness");
         let config = StorageConfig::default();
-        let mut snapshot = install(&cache, &config)?;
+        let mut snapshot = install(&cache, DEFAULT, &config)?;
         let pair = snapshot.pair.as_mut().unwrap();
         let remote = std::array::from_fn(|index| {
             let modified = aws_sdk_s3::primitives::DateTime::from_secs(1);
@@ -1066,6 +1153,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             update(
                 cache.clone(),
+                DEFAULT,
                 config.clone(),
                 remote.clone(),
                 UpdateControl::new(),
@@ -1123,13 +1211,20 @@ mod tests {
                 expect_disconnect(&mut mysql)
             });
             let config = mock_config(endpoint);
-            let old = install(&cache, &config)?.pair.unwrap();
+            let old = install(&cache, DEFAULT, &config)?.pair.unwrap();
             let control = UpdateControl::new();
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                update(cache.clone(), config, remote, control.clone(), |event| {
-                    assert!(!matches!(event, Progress::Publishing));
-                }),
+                update(
+                    cache.clone(),
+                    DEFAULT,
+                    config,
+                    remote,
+                    control.clone(),
+                    |event| {
+                        assert!(!matches!(event, Progress::Publishing));
+                    },
+                ),
             )
             .await?;
             server.join().unwrap()?;
@@ -1139,7 +1234,10 @@ mod tests {
             assert!(!error.contains("Cancelled"), "{error}");
             assert!(!control.cancelled());
             assert_no_pending(&cache)?;
-            assert_eq!(cache.load()?.pair.unwrap().generation, old.generation);
+            assert_eq!(
+                cache.load(DEFAULT)?.pair.unwrap().generation,
+                old.generation
+            );
             fs::remove_dir_all(cache.database.parent().unwrap())?;
         }
         Ok(())
@@ -1158,22 +1256,32 @@ mod tests {
             expect_disconnect(&mut mysql)
         });
         let config = mock_config(endpoint);
-        let old = install(&cache, &config)?.pair.unwrap();
+        let old = install(&cache, DEFAULT, &config)?.pair.unwrap();
         let control = UpdateControl::new();
         let action = control.clone();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            update(cache.clone(), config, remote, control, |progress| {
-                if matches!(progress, Progress::Verified(0)) {
-                    assert!(action.cancel());
-                }
-            }),
+            update(
+                cache.clone(),
+                DEFAULT,
+                config,
+                remote,
+                control,
+                |progress| {
+                    if matches!(progress, Progress::Verified(0)) {
+                        assert!(action.cancel());
+                    }
+                },
+            ),
         )
         .await?;
         server.join().unwrap()?;
         assert!(matches!(result, Err(DownloadError::Cancelled)));
         assert_no_pending(&cache)?;
-        assert_eq!(cache.load()?.pair.unwrap().generation, old.generation);
+        assert_eq!(
+            cache.load(DEFAULT)?.pair.unwrap().generation,
+            old.generation
+        );
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
     }
@@ -1191,10 +1299,10 @@ mod tests {
             ];
             let (endpoint, server) = server(bodies.clone());
             let config = mock_config(endpoint);
-            let before = if cache.load()?.pair.is_none() {
-                install(&cache, &config)?
+            let before = if cache.load(DEFAULT)?.pair.is_none() {
+                install(&cache, DEFAULT, &config)?
             } else {
-                cache.load()?
+                cache.load(DEFAULT)?
             };
             let old = before.pair.unwrap();
             let remote = mock_remote(&bodies);
@@ -1203,6 +1311,7 @@ mod tests {
                 std::time::Duration::from_secs(15),
                 update(
                     cache.clone(),
+                    DEFAULT,
                     config.clone(),
                     remote.clone(),
                     control,
@@ -1217,12 +1326,15 @@ mod tests {
                 assert!(snapshot.current(&config, &remote));
                 assert!(!cache.root.join(&old.generation).exists());
                 assert_eq!(
-                    cache.load()?.pair.unwrap().generation,
+                    cache.load(DEFAULT)?.pair.unwrap().generation,
                     snapshot.pair.unwrap().generation
                 );
             } else {
                 assert!(result.is_err());
-                assert_eq!(cache.load()?.pair.unwrap().generation, old.generation);
+                assert_eq!(
+                    cache.load(DEFAULT)?.pair.unwrap().generation,
+                    old.generation
+                );
             }
         }
         fs::remove_dir_all(cache.database.parent().unwrap())?;

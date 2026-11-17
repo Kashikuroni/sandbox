@@ -1,10 +1,12 @@
-//! Single-profile application metadata: identity, storage, settings and sandbox state.
+//! Application metadata: identity, storage, projects and their sandbox state.
 //!
-//! The schema is created by one init migration. Databases from older multi-project
-//! releases are never migrated: the file is archived next to the new database so a
-//! fresh profile starts from scratch while the previous data stays inspectable.
+//! Fresh files get the whole schema from one init migration. Single-profile v1
+//! databases fold into the implicit default project. Databases from older
+//! multi-project releases are never migrated: the file is archived next to the new
+//! database so a fresh profile starts from scratch while the data stays inspectable.
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use sandbox_core::{DEFAULT_PROJECT_ID, Project};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
@@ -13,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 #[derive(Clone)]
 pub struct Catalog {
@@ -59,14 +61,12 @@ impl Catalog {
         if database.exists() {
             let probe = Connection::open(&database)?;
             let version: i64 = probe.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            // Old multi-project releases used versions up to 5; the fresh schema restarts at 1.
-            // Distinguish them by table signature: a `projects` table means an old release.
+            // Old multi-project releases used versions up to 5 and always kept a
+            // `projects` table; no supported schema has ever created one.
             let legacy = if version == 0 {
                 is_legacy(&probe)?
-            } else if version > VERSION {
-                table(&probe, "projects")?
             } else {
-                false
+                table(&probe, "projects")?
             };
             ensure!(
                 version <= VERSION || legacy,
@@ -104,7 +104,9 @@ impl Catalog {
                 "CREATE TABLE IF NOT EXISTS installation(id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, password TEXT NOT NULL, root_password TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS storage(id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT NOT NULL, bucket TEXT NOT NULL, region TEXT NOT NULL, access_key TEXT NOT NULL, secret_key TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, json TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS backup_pair(id INTEGER PRIMARY KEY CHECK(id=1), manifest TEXT NOT NULL);",
+                CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS backup_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);",
             )?;
             let identity = (
                 crate::docker::nonce()?,
@@ -115,6 +117,40 @@ impl Catalog {
                 "INSERT OR IGNORE INTO installation VALUES(1,?1,?2,?3)",
                 params![identity.0, identity.1, identity.2],
             )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO project VALUES(?1,'Default','')",
+                params![DEFAULT_PROJECT_ID],
+            )?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+            tx.commit()?;
+        } else if version == 1 {
+            // The single-profile v1 file folds into the implicit default project.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '');
+                CREATE TABLE project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);",
+            )?;
+            if table(&tx, "backup_pair")? {
+                tx.execute_batch(
+                    "CREATE TABLE migrated_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+                    INSERT INTO migrated_pair(project_id,manifest) SELECT 'default',manifest FROM backup_pair;
+                    DROP TABLE backup_pair;
+                    ALTER TABLE migrated_pair RENAME TO backup_pair;",
+                )?;
+            } else {
+                tx.execute_batch(
+                    "CREATE TABLE backup_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);",
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO project VALUES(?1,'Default','')",
+                params![DEFAULT_PROJECT_ID],
+            )?;
+            tx.execute(
+                "INSERT INTO project_state(project_id,state) SELECT ?1,json FROM settings WHERE key='sandbox_state'",
+                params![DEFAULT_PROJECT_ID],
+            )?;
+            tx.execute("DELETE FROM settings WHERE key='sandbox_state'", [])?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
         }
@@ -169,22 +205,82 @@ impl Catalog {
         )?;
         Ok(())
     }
-    pub fn sandbox_state<T: DeserializeOwned + Default>(&self) -> Result<T> {
-        self.setting("sandbox_state")
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        let db = self.db()?;
+        let mut statement = db.prepare("SELECT id,name,s3_prefix FROM project ORDER BY id")?;
+        let projects = statement
+            .query_map([], |row| {
+                Ok(Project {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    s3_prefix: row.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(projects)
     }
-    pub fn save_sandbox_state(&self, value: &impl Serialize) -> Result<()> {
-        self.save_setting("sandbox_state", value)
+    pub fn save_project(&self, project: &Project) -> Result<()> {
+        ensure!(
+            sandbox_core::valid_project_id(&project.id),
+            "Project id must be 1-32 lowercase latin letters, digits or dashes"
+        );
+        ensure!(
+            !project.name.trim().is_empty(),
+            "Project name must not be empty"
+        );
+        self.db()?.execute(
+            "INSERT INTO project(id,name,s3_prefix) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET name=excluded.name,s3_prefix=excluded.s3_prefix",
+            params![project.id, project.name.trim(), project.s3_prefix],
+        )?;
+        Ok(())
     }
-    pub fn backup_manifest(&self) -> Result<Option<String>> {
+    /// Removes the project's catalog rows; cached archives and Docker resources are
+    /// cleaned by their owners. The implicit default project is not deletable.
+    pub fn delete_project(&self, id: &str) -> Result<()> {
+        ensure!(
+            id != DEFAULT_PROJECT_ID,
+            "The default project cannot be deleted"
+        );
+        let db = self.db()?;
+        db.execute("DELETE FROM backup_pair WHERE project_id=?1", params![id])?;
+        db.execute("DELETE FROM project_state WHERE project_id=?1", params![id])?;
+        let removed = db.execute("DELETE FROM project WHERE id=?1", params![id])?;
+        ensure!(removed == 1, "Unknown project");
+        Ok(())
+    }
+    pub fn project_state<T: DeserializeOwned + Default>(&self, project: &str) -> Result<T> {
+        let value: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT state FROM project_state WHERE project_id=?1",
+                [project],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    }
+    pub fn save_project_state(&self, project: &str, value: &impl Serialize) -> Result<()> {
+        self.db()?.execute(
+            "INSERT INTO project_state(project_id,state) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET state=excluded.state",
+            params![project, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+    pub fn backup_manifest(&self, project: &str) -> Result<Option<String>> {
         Ok(self
             .db()?
-            .query_row("SELECT manifest FROM backup_pair WHERE id=1", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT manifest FROM backup_pair WHERE project_id=?1",
+                [project],
+                |r| r.get(0),
+            )
             .optional()?)
     }
-    pub fn save_backup_manifest(&self, manifest: &str) -> Result<()> {
-        self.db()?.execute("INSERT INTO backup_pair(id,manifest) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest", params![manifest])?;
+    pub fn save_backup_manifest(&self, project: &str, manifest: &str) -> Result<()> {
+        self.db()?.execute("INSERT INTO backup_pair(project_id,manifest) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET manifest=excluded.manifest", params![project, manifest])?;
         Ok(())
     }
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -217,8 +313,9 @@ mod tests {
         let path = root.join("application.sqlite3");
         let catalog = Catalog::open(path.clone())?;
         assert!(!catalog.owner.is_empty());
-        let state: serde_json::Value = catalog.sandbox_state()?;
+        let state: serde_json::Value = catalog.project_state(DEFAULT_PROJECT_ID)?;
         assert_eq!(state, serde_json::Value::Null);
+        assert_eq!(catalog.projects()?, vec![Project::default_project()]);
         assert_eq!(
             fs::read_dir(&root)?
                 .filter_map(|e| e.ok())
@@ -245,14 +342,40 @@ mod tests {
         catalog.save_setting("docker_connection", &serde_json::json!({"engine":"e"}))?;
         let value: serde_json::Value = catalog.setting("docker_connection")?;
         assert_eq!(value["engine"], "e");
-        catalog.save_sandbox_state(&serde_json::json!({"active":{"id":"x"}}))?;
-        let state: serde_json::Value = catalog.sandbox_state()?;
+        catalog.save_project_state(
+            DEFAULT_PROJECT_ID,
+            &serde_json::json!({"active":{"id":"x"}}),
+        )?;
+        let state: serde_json::Value = catalog.project_state(DEFAULT_PROJECT_ID)?;
         assert_eq!(state["active"]["id"], "x");
-        catalog.save_backup_manifest(r#"{"generation":"pair-1"}"#)?;
+        catalog.save_backup_manifest(DEFAULT_PROJECT_ID, r#"{"generation":"pair-1"}"#)?;
         assert_eq!(
-            catalog.backup_manifest()?.as_deref(),
+            catalog.backup_manifest(DEFAULT_PROJECT_ID)?.as_deref(),
             Some(r#"{"generation":"pair-1"}"#)
         );
+        catalog.save_backup_manifest("demo", r#"{"generation":"pair-2"}"#)?;
+        assert_eq!(
+            catalog.backup_manifest("demo")?.as_deref(),
+            Some(r#"{"generation":"pair-2"}"#)
+        );
+        catalog.save_project(&Project {
+            id: "demo".into(),
+            name: "Demo".into(),
+            s3_prefix: "demo/".into(),
+        })?;
+        let projects = catalog.projects()?;
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[1].s3_prefix, "demo/");
+        catalog.save_project(&Project {
+            id: "demo".into(),
+            name: "Renamed".into(),
+            s3_prefix: "demo/".into(),
+        })?;
+        assert_eq!(catalog.projects()?[1].name, "Renamed");
+        assert!(catalog.delete_project("demo").is_ok());
+        assert!(catalog.backup_manifest("demo")?.is_none());
+        assert_eq!(catalog.projects()?, vec![Project::default_project()]);
+        assert!(catalog.delete_project(DEFAULT_PROJECT_ID).is_err());
         Ok(())
     }
     #[test]
@@ -290,8 +413,79 @@ mod tests {
                 "CREATE TABLE sandbox_identity(id INTEGER PRIMARY KEY,owner TEXT,password TEXT,root_password TEXT);",
             )?;
         }
+        let catalog = Catalog::open(path.clone())?;
+        catalog_roundtrip(catalog)?;
+        // An old multi-project release that already used version 1 is archived too.
+        fs::remove_file(&path)?;
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "CREATE TABLE projects(id TEXT PRIMARY KEY,json TEXT NOT NULL);
+                PRAGMA user_version=1;",
+            )?;
+        }
         let catalog = Catalog::open(path)?;
         catalog_roundtrip(catalog)?;
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn v1_database_migrates_into_the_default_project() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("sandbox-catalog-v1-{}", crate::docker::nonce()?));
+        fs::create_dir_all(&root)?;
+        let path = root.join("application.sqlite3");
+        {
+            let db = Connection::open(&path)?;
+            let owner = crate::docker::nonce()?;
+            let password = crate::docker::nonce()?;
+            let root_password = crate::docker::nonce()?;
+            db.execute_batch(&format!(
+                "CREATE TABLE installation(id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, password TEXT NOT NULL, root_password TEXT NOT NULL);
+                CREATE TABLE storage(id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT NOT NULL, bucket TEXT NOT NULL, region TEXT NOT NULL, access_key TEXT NOT NULL, secret_key TEXT NOT NULL);
+                CREATE TABLE settings(key TEXT PRIMARY KEY, json TEXT NOT NULL);
+                CREATE TABLE backup_pair(id INTEGER PRIMARY KEY CHECK(id=1), manifest TEXT NOT NULL);
+                INSERT INTO installation VALUES(1,'{owner}','{password}','{root_password}');
+                INSERT INTO storage VALUES(1,'https://s3.example','bucket','region','key','secret');
+                INSERT INTO settings VALUES('sandbox_state','{{\"active\":{{\"id\":\"x\"}}}}');
+                INSERT INTO backup_pair VALUES(1,'{{\"generation\":\"pair-1\"}}');
+                PRAGMA user_version=1;",
+            ))?;
+        }
+        let catalog = Catalog::open(path.clone())?;
+        assert_eq!(catalog.projects()?, vec![Project::default_project()]);
+        let state: serde_json::Value = catalog.project_state(DEFAULT_PROJECT_ID)?;
+        assert_eq!(state["active"]["id"], "x");
+        assert_eq!(
+            catalog.backup_manifest(DEFAULT_PROJECT_ID)?.as_deref(),
+            Some(r#"{"generation":"pair-1"}"#)
+        );
+        // Storage survives the migration untouched and sandbox_state left the KV table.
+        let db = Connection::open(&path)?;
+        assert_eq!(
+            db.query_row("SELECT bucket FROM storage WHERE id=1", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "bucket"
+        );
+        let kv: Option<String> = db
+            .query_row(
+                "SELECT json FROM settings WHERE key='sandbox_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        assert!(kv.is_none());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            VERSION
+        );
+        // The migrated file keeps opening without rerunning the migration.
+        drop(db);
+        drop(catalog);
+        Catalog::open(path)?;
         fs::remove_dir_all(root)?;
         Ok(())
     }

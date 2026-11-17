@@ -75,6 +75,61 @@ pub struct StorageConfig {
     pub access_key: String,
     pub secret_key: String,
 }
+
+pub const DEFAULT_PROJECT_ID: &str = "default";
+
+/// A named backup set with its own S3 prefix and sandbox. The id is stable while the
+/// display name can change; the prefix is empty for the implicit default project.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub s3_prefix: String,
+}
+
+impl Project {
+    pub fn default_project() -> Self {
+        Self {
+            id: DEFAULT_PROJECT_ID.into(),
+            name: "Default".into(),
+            s3_prefix: String::new(),
+        }
+    }
+    /// Full S3 key prefix for a source: `demo/` + `ch/` -> `demo/ch/`.
+    pub fn prefix_for(&self, source: &str) -> String {
+        format!("{}{}", self.s3_prefix, source)
+    }
+}
+
+pub fn valid_project_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && !id.starts_with('-')
+        && !id.ends_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Normalizes a per-project S3 prefix: empty, or `demo/` with a trailing slash.
+pub fn normalize_prefix(prefix: &str) -> Result<String> {
+    let prefix = prefix.trim();
+    anyhow::ensure!(
+        prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/')),
+        "Prefix may contain only latin letters, digits, '-', '_' and '/'"
+    );
+    anyhow::ensure!(!prefix.starts_with('/'), "Prefix must not start with '/'");
+    anyhow::ensure!(!prefix.contains("//"), "Prefix must not contain '//'");
+    if prefix.is_empty() {
+        return Ok(String::new());
+    }
+    anyhow::ensure!(
+        prefix.ends_with('/'),
+        "Prefix must end with '/', for example 'demo/'"
+    );
+    Ok(prefix.to_string())
+}
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {

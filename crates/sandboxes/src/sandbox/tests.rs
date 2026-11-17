@@ -224,7 +224,7 @@ fn prepare_backups(manager: &Manager, source: &Instance, root: &std::path::Path)
     manager
         .store
         .catalog
-        .save_backup_manifest(&serde_json::to_string(&pair)?)?;
+        .save_backup_manifest(DEFAULT_PROJECT_ID, &serde_json::to_string(&pair)?)?;
     manager.stop_followers();
     manager.remove_instance(source)?;
     Ok(())
@@ -329,9 +329,9 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
         restored.ports, ports,
         "Restoring new data must preserve client endpoints"
     );
-    let first = Cache::for_database(manager.store.database.clone())?.lease()?;
+    let first = Cache::for_database(manager.store.database.clone())?.lease(DEFAULT_PROJECT_ID)?;
     assert_eq!(first.pair.generation, generation);
-    let second = Cache::for_database(manager.store.database.clone())?.lease()?;
+    let second = Cache::for_database(manager.store.database.clone())?.lease(DEFAULT_PROJECT_ID)?;
     assert_eq!(
         second.pair.generation, generation,
         "Readers share the verified archive pair"
