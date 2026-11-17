@@ -7,6 +7,7 @@ use crate::{
 };
 use gpui::{Context, Div, Render, Window, div, prelude::*, px, rgb};
 use sandbox_backups::service::Service;
+use sandbox_core::Project;
 use sandbox_ui::selectable_text::SelectableText;
 use std::sync::{Arc, atomic::Ordering};
 use std::{
@@ -47,6 +48,7 @@ pub struct BackupsView {
     config: StorageConfig,
     service: Arc<Service>,
     revision: u64,
+    project: Project,
     rows: [Row; 2],
     events: mpsc::Sender<Event>,
     theme: ThemeMode,
@@ -97,6 +99,7 @@ impl BackupsView {
             revision: service.revision.load(Ordering::Acquire),
             service,
             theme,
+            project: Project::default_project(),
             events,
             rows: std::array::from_fn(|_| Row {
                 expanded: false,
@@ -150,9 +153,12 @@ impl BackupsView {
             self.rows[index].loading = true;
             self.rows[index].error = None;
             let events = self.events.clone();
-            if let Err(error) = self.service.check_remote(index, move |result| {
-                let _ = events.send(Event::Listed(index, result));
-            }) {
+            if let Err(error) = self
+                .service
+                .check_remote(&self.project, index, move |result| {
+                    let _ = events.send(Event::Listed(index, result));
+                })
+            {
                 self.rows[index].loading = false;
                 self.rows[index].error = Some(error.to_string());
             }
@@ -165,7 +171,7 @@ impl BackupsView {
         self.message = None;
         self.local_loading = true;
         let events = self.events.clone();
-        if let Err(error) = self.service.check_local(move |result| {
+        if let Err(error) = self.service.check_local(&self.project.id, move |result| {
             let _ = events.send(Event::Local(result));
         }) {
             self.local_loading = false;
@@ -190,6 +196,7 @@ impl BackupsView {
         let events = self.events.clone();
         let finish = self.events.clone();
         match self.service.download(
+            &self.project,
             remote,
             move |event| {
                 let _ = events.send(Event::Progress(event));
@@ -217,6 +224,7 @@ impl BackupsView {
         let events = self.events.clone();
         let finish = self.events.clone();
         match self.service.verify(
+            &self.project.id,
             move |event| {
                 let _ = events.send(Event::Progress(event));
             },

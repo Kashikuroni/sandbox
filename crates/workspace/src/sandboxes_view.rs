@@ -9,6 +9,7 @@ use gpui::{
     ClipboardItem, Context, Div, FocusHandle, ListAlignment, ListState, Render, Window, div, list,
     prelude::*, px, rgb,
 };
+use sandbox_core::Project;
 use sandbox_ui::selectable_text::SelectableText;
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -197,7 +198,9 @@ impl SandboxesView {
         self.lines = lines;
     }
     fn run_sandbox(&mut self, replace: bool, cx: &mut Context<Self>) {
-        let result = self.application.run_sandbox(replace);
+        let result = self
+            .application
+            .run_sandbox(&Project::default_project(), replace);
         self.error = result
             .err()
             .map(|e| crate::logging::redact(&format!("{e:#}")));

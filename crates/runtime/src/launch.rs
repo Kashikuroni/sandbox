@@ -1,13 +1,15 @@
 //! One user command coordinates backup freshness and the database lifecycle.
 use super::*;
+use sandbox_core::Project;
 use sandbox_sandboxes::sandbox::Action;
 
 impl Runtime {
-    pub fn run_sandbox(self: &Arc<Self>, replace_databases: bool) -> Result<()> {
+    pub fn run_sandbox(self: &Arc<Self>, project: &Project, replace_databases: bool) -> Result<()> {
         anyhow::ensure!(!self.is_stopping(), "Application is shutting down");
         let manager = self.manager();
         let runtime = self.clone();
         let progress = manager.clone();
+        let project = project.clone();
         manager.launch_prepared(
             if replace_databases {
                 Action::Create
@@ -21,7 +23,7 @@ impl Runtime {
                 // A normal start never refreshes an existing generation, even if S3 has newer data.
                 if replace_databases || !controller.has_database_data()? {
                     let backups = runtime.backups();
-                    backups.ensure_latest(&cancel, move |stage, fraction| {
+                    backups.ensure_latest(&project, &cancel, move |stage, fraction| {
                         progress.report(stage, fraction)
                     })?;
                 }

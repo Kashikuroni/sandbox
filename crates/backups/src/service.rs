@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use sandbox_core::{
-    DEFAULT_PROJECT_ID, StorageConfig,
+    Project, StorageConfig,
     operations::{Operation, Operations},
 };
 use sandbox_platform::{catalog::Catalog, database};
@@ -24,7 +24,7 @@ pub struct Service {
     operations: Arc<Operations>,
     activity: Arc<AtomicUsize>,
     pub revision: AtomicU64,
-    update: Mutex<Option<UpdateControl>>,
+    update: Mutex<std::collections::HashMap<String, UpdateControl>>,
     preparation: Mutex<()>,
 }
 struct Activity(Arc<AtomicUsize>);
@@ -33,10 +33,10 @@ impl Drop for Activity {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
-struct Updating(Arc<Service>);
+struct Updating(Arc<Service>, String);
 impl Drop for Updating {
     fn drop(&mut self) {
-        *self.0.update.lock().unwrap() = None;
+        self.0.update.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -51,7 +51,7 @@ impl Service {
             operations,
             activity: Arc::new(AtomicUsize::new(0)),
             revision: AtomicU64::new(0),
-            update: Mutex::new(None),
+            update: Mutex::new(std::collections::HashMap::new()),
             preparation: Mutex::new(()),
         }))
     }
@@ -92,6 +92,7 @@ impl Service {
     /// Shared cache: serialize preparation, reuse manual updates, cancel only our own download.
     pub fn ensure_latest(
         self: &Arc<Self>,
+        project: &Project,
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(String, Option<f32>) + Send + Sync + 'static,
     ) -> Result<()> {
@@ -115,14 +116,18 @@ impl Service {
             }
         };
         let (storage, _activity) = self.reserve();
-        while self.update.lock().unwrap().is_some() {
+        while self.update.lock().unwrap().get(&project.id).is_some() {
             check()?;
             std::thread::sleep(Duration::from_millis(100));
         }
+        let prefixes = [
+            project.prefix_for(backup_cache::SOURCES[0].1),
+            project.prefix_for(backup_cache::SOURCES[1].1),
+        ];
         let remote=self.operations.handle().block_on(async {
             let request=async {
                 let client=storage.client().await?;
-                let (ch,mysql)=tokio::try_join!(backups::latest_backup(&client,&storage.bucket,backup_cache::SOURCES[0].1),backups::latest_backup(&client,&storage.bucket,backup_cache::SOURCES[1].1))?;
+                let (ch,mysql)=tokio::try_join!(backups::latest_backup(&client,&storage.bucket,&prefixes[0]),backups::latest_backup(&client,&storage.bucket,&prefixes[1]))?;
                 Ok::<_,anyhow::Error>([ch.context("No ClickHouse backup found")?,mysql.context("No MySQL backup found")?])
             };
             tokio::select!{result=request=>result,_=async{while !cancel.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(100)).await;}}=>Err(anyhow::anyhow!("Cancelled"))}
@@ -131,14 +136,10 @@ impl Service {
         let progress = Arc::new(progress);
         loop {
             check()?;
-            if self
-                .cache
-                .load(DEFAULT_PROJECT_ID)?
-                .current(&storage, &remote)
-            {
+            if self.cache.load(&project.id)?.current(&storage, &remote) {
                 return Ok(());
             }
-            if self.update.lock().unwrap().is_some() {
+            if self.update.lock().unwrap().get(&project.id).is_some() {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -149,6 +150,7 @@ impl Service {
                 std::sync::atomic::AtomicU64::new(0),
             ]);
             let download = self.download(
+                project,
                 remote.clone(),
                 move |event| {
                     let title = |index| if index == 0 { "ClickHouse" } else { "MySQL" };
@@ -183,7 +185,7 @@ impl Service {
             let control = match download {
                 Ok(control) => control,
                 Err(error) => {
-                    if self.update.lock().unwrap().is_some() {
+                    if self.update.lock().unwrap().get(&project.id).is_some() {
                         continue;
                     }
                     return Err(error);
@@ -207,17 +209,19 @@ impl Service {
     }
     pub fn check_local(
         self: &Arc<Self>,
+        project: &str,
         finished: impl FnOnce(std::result::Result<Snapshot, String>) + Send + 'static,
     ) -> Result<()> {
         let (_, activity) = self.reserve();
         let cache = self.cache.clone();
+        let project = project.to_string();
         self.operations.spawn_blocking(
             "Check local backups",
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             move |job| {
                 let _activity = activity;
                 job.running();
-                let result = cache.load(DEFAULT_PROJECT_ID).map_err(|e| format!("{e:#}"));
+                let result = cache.load(&project).map_err(|e| format!("{e:#}"));
                 let outcome = result
                     .as_ref()
                     .map(|_| ())
@@ -230,15 +234,16 @@ impl Service {
     }
     pub fn check_remote(
         self: &Arc<Self>,
+        project: &Project,
         index: usize,
         finished: impl FnOnce(std::result::Result<Option<Backup>, String>) + Send + 'static,
     ) -> Result<()> {
         ensure!(index < 2, "Unknown backup source");
         let (storage, activity) = self.reserve();
-        let prefix = backup_cache::SOURCES[index].1;
+        let prefix = project.prefix_for(backup_cache::SOURCES[index].1);
         self.operations.spawn("Check S3 backups",move |job|async move {
             let _activity=activity;let mut cancel=job.cancellation();
-            let request=async {let client=storage.client().await?;backups::latest_backup(&client,&storage.bucket,prefix).await};
+            let request=async {let client=storage.client().await?;backups::latest_backup(&client,&storage.bucket,&prefix).await};
             let result=if job.flag.load(Ordering::Acquire){Err(anyhow::anyhow!("Cancelled"))}else{tokio::select!{result=request=>result,_=cancel.changed()=>Err(anyhow::anyhow!("Cancelled"))}}.map_err(|e|format!("{e:#}"));
             let outcome=result.as_ref().map(|_|()).map_err(|e|anyhow::anyhow!("{e}"));finished(result);outcome
         })?;
@@ -246,23 +251,28 @@ impl Service {
     }
     pub fn download(
         self: &Arc<Self>,
+        project: &Project,
         remote: [Backup; 2],
         progress: impl FnMut(Progress) + Send + 'static,
         finished: impl FnOnce(std::result::Result<Snapshot, DownloadError>) + Send + 'static,
     ) -> Result<UpdateControl> {
         let mut update = self.update.lock().unwrap();
-        ensure!(update.is_none(), "A backup update is already running");
+        ensure!(
+            update.get(&project.id).is_none(),
+            "A backup update is already running"
+        );
         let control = UpdateControl::new();
-        *update = Some(control.clone());
+        update.insert(project.id.clone(), control.clone());
         drop(update);
-        let release = Updating(self.clone());
+        let release = Updating(self.clone(), project.id.clone());
         let (storage, activity) = self.reserve();
         let cache = self.cache.clone();
+        let id = project.id.clone();
         let action = control.clone();
         let registration=self.operations.spawn("Download backups",move |job|async move {
             let _release=release;let _activity=activity;
             let mut cancel=job.cancellation();if job.flag.load(Ordering::Acquire){action.cancel();}
-            let work=backup_cache::update(cache,DEFAULT_PROJECT_ID,storage,remote,action.clone(),progress);tokio::pin!(work);
+            let work=backup_cache::update(cache,&id,storage,remote,action.clone(),progress);tokio::pin!(work);
             let result=tokio::select!{biased;_=cancel.changed()=>{action.cancel();work.await},result=&mut work=>result};
             complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
         });
@@ -271,22 +281,27 @@ impl Service {
     }
     pub fn verify(
         self: &Arc<Self>,
+        project: &str,
         progress: impl FnMut(Progress) + Send + 'static,
         finished: impl FnOnce(std::result::Result<Snapshot, DownloadError>) + Send + 'static,
     ) -> Result<UpdateControl> {
         let mut update = self.update.lock().unwrap();
-        ensure!(update.is_none(), "A backup operation is already running");
+        ensure!(
+            update.get(project).is_none(),
+            "A backup operation is already running"
+        );
         let control = UpdateControl::new();
-        *update = Some(control.clone());
+        update.insert(project.to_string(), control.clone());
         drop(update);
-        let release = Updating(self.clone());
+        let release = Updating(self.clone(), project.to_string());
         let (_, activity) = self.reserve();
         let cache = self.cache.clone();
+        let id = project.to_string();
         let action = control.clone();
         self.operations.spawn("Verify backups",move |job|async move {
             let _release=release;let _activity=activity;let mut cancel=job.cancellation();
             if job.flag.load(Ordering::Acquire){action.cancel();}
-            let check=action.clone();let mut worker=tokio::task::spawn_blocking(move ||backup_cache::verify_local(cache,DEFAULT_PROJECT_ID,check,progress));
+            let check=action.clone();let mut worker=tokio::task::spawn_blocking(move ||backup_cache::verify_local(cache,&id,check,progress));
             let joined=tokio::select!{biased;_=cancel.changed()=>{action.cancel();worker.await},result=&mut worker=>result};
             let result=joined.unwrap_or_else(|error|Err(DownloadError::Failed(error.to_string())));
             complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
@@ -322,14 +337,18 @@ mod tests {
         let service = Service::new(catalog, operations.clone())?;
         let guard = service.preparation.lock().unwrap();
         let foreign = UpdateControl::new();
-        *service.update.lock().unwrap() = Some(foreign.clone());
+        service
+            .update
+            .lock()
+            .unwrap()
+            .insert("default".into(), foreign.clone());
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (send, receive) = std::sync::mpsc::channel();
         let result = std::thread::scope(|scope| {
             let worker = service.clone();
             let signal = cancel.clone();
             let job = scope.spawn(move || {
-                worker.ensure_latest(&signal, move |_, _| {
+                worker.ensure_latest(&Project::default_project(), &signal, move |_, _| {
                     let _ = send.send(());
                 })
             });
