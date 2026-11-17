@@ -20,7 +20,7 @@ use gpui::{
 
 mod backups_view;
 use icons::{Assets, Icon};
-use sandbox_core::{Project, normalize_prefix, valid_project_id};
+use sandbox_core::{Project, StorageConfig, normalize_prefix, valid_project_id};
 use settings::{Settings, SettingsModel};
 use text_input::TextInput;
 use theme::{Palette, ThemeMode};
@@ -98,6 +98,8 @@ struct ProjectForm {
     prefix: gpui::Entity<TextInput>,
     /// Backups location: a chosen project folder, or None for the application folder.
     folder: Option<std::path::PathBuf>,
+    /// S3 connection fields: endpoint, bucket, region, access key, secret key.
+    connection: [gpui::Entity<TextInput>; 5],
     error: Option<String>,
 }
 
@@ -430,11 +432,37 @@ impl Workspace {
         let folder = editing
             .as_ref()
             .and_then(|project| project.backups_dir.clone());
+        let saved = editing
+            .as_ref()
+            .and_then(|project| project.storage.clone())
+            .unwrap_or_default();
+        let saved = [
+            saved.endpoint,
+            saved.bucket,
+            saved.region,
+            saved.access_key,
+            saved.secret_key,
+        ];
+        let placeholders = [
+            "https://s3.example.com",
+            "bucket",
+            "region",
+            "Access key",
+            "Secret key",
+        ];
+        let connection = std::array::from_fn(|index| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(saved[index].clone(), index >= 3, theme, cx);
+                input.set_placeholder(placeholders[index]);
+                input
+            })
+        });
         self.project_form = Some(ProjectForm {
             editing,
             name,
             prefix,
             folder,
+            connection,
             error: None,
         });
         self.project_form
@@ -480,14 +508,19 @@ impl Workspace {
     }
 
     fn submit_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((editing, name, prefix_input, folder)) = self.project_form.as_ref().map(|form| {
-            (
-                form.editing.clone(),
-                form.name.read(cx).value(),
-                form.prefix.read(cx).value(),
-                form.folder.clone(),
-            )
-        }) else {
+        let Some((editing, name, prefix_input, folder, connection)) =
+            self.project_form.as_ref().map(|form| {
+                let connection: [String; 5] =
+                    std::array::from_fn(|index| form.connection[index].read(cx).value());
+                (
+                    form.editing.clone(),
+                    form.name.read(cx).value(),
+                    form.prefix.read(cx).value(),
+                    form.folder.clone(),
+                    connection,
+                )
+            })
+        else {
             return;
         };
         let mut fail = |message: String, cx: &mut Context<Self>| {
@@ -508,6 +541,34 @@ impl Workspace {
                 return;
             }
         };
+        let storage = if connection.iter().all(|value| value.trim().is_empty()) {
+            None
+        } else {
+            let config = StorageConfig {
+                endpoint: connection[0].trim().into(),
+                bucket: connection[1].trim().into(),
+                region: connection[2].trim().into(),
+                access_key: connection[3].clone(),
+                secret_key: connection[4].clone(),
+            };
+            match config.validate() {
+                Ok(()) => Some(config),
+                Err(error) => {
+                    fail(format!("{error:#}"), cx);
+                    return;
+                }
+            }
+        };
+        if storage.is_some() && self.application.backups().busy() {
+            fail(
+                "Wait for the current backup operations before changing the connection.".into(),
+                cx,
+            );
+            return;
+        }
+        if let Some(config) = &storage {
+            crate::logging::register_credentials(&config.access_key, &config.secret_key);
+        }
         match editing {
             None => {
                 let id = slug_from_name(&name);
@@ -521,7 +582,7 @@ impl Workspace {
                         name,
                         s3_prefix: prefix,
                         backups_dir: folder,
-                        storage: None,
+                        storage,
                     };
                     match self.application.create_project(&project) {
                         Ok(_) => {
@@ -538,6 +599,7 @@ impl Workspace {
             Some(mut project) => {
                 project.name = name;
                 project.s3_prefix = prefix;
+                project.storage = storage;
                 match self.application.catalog.save_project(&project) {
                     Ok(()) => {
                         self.project_form = None;
@@ -621,6 +683,11 @@ impl Workspace {
                             ),
                         )))
                 })
+                .child(div().text_sm().text_color(rgb(p.text_muted)).child("S3 connection (optional)"))
+                .children(form.connection.iter().cloned())
+                .child(div().text_sm().text_color(rgb(p.text_muted)).child(
+                    "Leave empty for an import-only project; filled values let the project download from S3.",
+                ))
                 .children(form.error.as_ref().map(|error| div().text_sm().text_color(rgb(p.error)).child(error.clone())))
                 .child(div().flex().justify_end().gap_2()
                     .child(text_button("cancel-project-form", "Cancel", p, cx, |v, window, cx| v.close_project_form(window, cx)))
