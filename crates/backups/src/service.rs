@@ -308,6 +308,36 @@ impl Service {
         })?;
         Ok(control)
     }
+    /// Copies a pair of local archives into the project's cache slot.
+    pub fn import(
+        self: &Arc<Self>,
+        project: &str,
+        files: [PathBuf; 2],
+        progress: impl FnMut(Progress) + Send + 'static,
+        finished: impl FnOnce(std::result::Result<Snapshot, DownloadError>) + Send + 'static,
+    ) -> Result<UpdateControl> {
+        let mut update = self.update.lock().unwrap();
+        ensure!(
+            update.get(project).is_none(),
+            "A backup operation is already running"
+        );
+        let control = UpdateControl::new();
+        update.insert(project.to_string(), control.clone());
+        drop(update);
+        let release = Updating(self.clone(), project.to_string());
+        let (_, activity) = self.reserve();
+        let cache = self.cache.clone();
+        let id = project.to_string();
+        let action = control.clone();
+        self.operations.spawn("Import backups",move |job|async move {
+            let _release=release;let _activity=activity;let mut cancel=job.cancellation();
+            if job.flag.load(Ordering::Acquire){action.cancel();}
+            let work=backup_cache::import(cache,&id,files,action.clone(),progress);tokio::pin!(work);
+            let result=tokio::select!{biased;_=cancel.changed()=>{action.cancel();work.await},result=&mut work=>result};
+            complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
+        })?;
+        Ok(control)
+    }
 }
 fn complete(job: &Operation, result: &std::result::Result<Snapshot, DownloadError>) {
     if matches!(result, Err(DownloadError::Cancelled)) {

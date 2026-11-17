@@ -16,14 +16,17 @@ use tokio::sync::watch;
 pub const SOURCES: [(&str, &str); 2] = [("ClickHouse", "ch/"), ("MySQL", "mysql/")];
 pub const FILES: [&str; 2] = ["clickhouse.tar.zst", "mysql.xbstream.zst"];
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Where a pair came from. S3 pairs keep their storage identity for freshness
+/// checks; imported pairs never compare against an S3 listing.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Origin {
-    endpoint: String,
-    bucket: String,
+#[serde(untagged)]
+pub enum Origin {
+    S3 { endpoint: String, bucket: String },
+    Imported,
 }
 impl Origin {
     pub fn new(config: &StorageConfig) -> Self {
-        Self {
+        Self::S3 {
             endpoint: config.endpoint.trim_end_matches('/').into(),
             bucket: config.bucket.clone(),
         }
@@ -83,6 +86,11 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn missing(&self) -> bool {
         self.pair.is_none() || self.valid.contains(&false)
+    }
+    pub fn imported(&self) -> bool {
+        self.pair
+            .as_ref()
+            .is_some_and(|pair| pair.origin == Origin::Imported)
     }
     pub fn current(&self, config: &StorageConfig, remote: &[Backup; 2]) -> bool {
         !self.missing()
@@ -456,7 +464,7 @@ pub async fn update(
     let result = async {
         let pending = tokio::task::spawn_blocking(move || cache.begin(&project)).await??;
         let client = config.client().await?;
-        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
         let verifier = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let mut tasks = tokio::task::JoinSet::new();
         for (index, backup) in remote.into_iter().enumerate() {
@@ -518,65 +526,14 @@ pub async fn update(
             });
         }
         drop(events);
-        let mut records = [None, None];
-        let mut failure = None;
-        // Cooperatively stop and join every worker before Pending can remove its
-        // directory. Aborting a task would leave its blocking verifier running.
-        while !tasks.is_empty() {
-            tokio::select! {
-                Some(event) = receiver.recv() => progress(event),
-                Some(result) = tasks.join_next() => {
-                    match result.map_err(anyhow::Error::from).and_then(|result| result) {
-                        Ok((index, record)) => records[index] = Some(record),
-                        Err(error) => {
-                            if failure.is_none() {
-                                failure = Some(error);
-                                // Stop siblings without marking an internal error as user cancellation.
-                                control.sender.send_replace(true);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        while let Some(event) = receiver.recv().await {
-            progress(event);
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
+        let records = collect_records(tasks, receiver, &control, &mut progress).await?;
         anyhow::ensure!(!*cancel.borrow(), "Cancelled");
         let pair = Pair {
             generation: pending.generation.clone(),
             origin: Origin::new(&config),
-            records: records.map(|record| record.expect("Both backup workers succeeded")),
+            records,
         };
-        progress(Progress::WaitingForReaders);
-        let publication = loop {
-            ensure!(!control.cancelled(), "Cancelled");
-            match pending.cache.named_lock(".lock", false) {
-                Ok(lock) => break Some(lock),
-                Err(error) => {
-                    if !error.chain().any(|error| {
-                        matches!(
-                            error.downcast_ref::<std::fs::TryLockError>(),
-                            Some(std::fs::TryLockError::WouldBlock)
-                        )
-                    }) {
-                        return Err(error);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
-        };
-        control.begin_publish()?;
-        progress(Progress::Publishing);
-        tokio::task::spawn_blocking(move || {
-            let _publication = publication;
-            let mut pending = pending;
-            pending.publish(pair)
-        })
-        .await?
+        publish_pair(pending, pair, &control, &mut progress).await
     }
     .await;
     result.map_err(|error: anyhow::Error| {
@@ -586,6 +543,202 @@ pub async fn update(
             DownloadError::Failed(format!("{error:#}"))
         }
     })
+}
+
+/// Copies a pair of local archive files into the cache with the same verification
+/// and publication guarantees as an S3 update. The selected source files stay
+/// untouched; the pair remains available across restarts like any downloaded pair.
+pub async fn import(
+    cache: Cache,
+    project: &str,
+    files: [PathBuf; 2],
+    control: UpdateControl,
+    mut progress: impl FnMut(Progress) + Send,
+) -> std::result::Result<Snapshot, DownloadError> {
+    let cancel = control.sender.subscribe();
+    let project = project.to_string();
+    let result = async {
+        let pending = tokio::task::spawn_blocking(move || cache.begin(&project)).await??;
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let verifier = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, source) in files.into_iter().enumerate() {
+            let path = pending.directory.join(FILES[index]);
+            let events = events.clone();
+            let check_cancel = cancel.clone();
+            let verifier = verifier.clone();
+            tasks.spawn(async move {
+                let _ = events.send(Progress::Started(index));
+                let copy_events = events.clone();
+                let copy_cancel = check_cancel.clone();
+                let copy_path = path.clone();
+                let (size, modified, key) =
+                    tokio::task::spawn_blocking(move || -> Result<(u64, String, String)> {
+                        ensure!(!*copy_cancel.borrow(), "Cancelled");
+                        let metadata = fs::symlink_metadata(&source)
+                            .with_context(|| format!("Could not read {}", source.display()))?;
+                        ensure!(
+                            metadata.file_type().is_file(),
+                            "Selected path is not a regular file"
+                        );
+                        ensure!(metadata.len() > 0, "Selected file is empty");
+                        let modified = metadata.modified()?.duration_since(UNIX_EPOCH)?;
+                        let key = source
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| FILES[index].to_string());
+                        let mut reader = File::open(&source)
+                            .with_context(|| format!("Could not open {}", source.display()))?;
+                        let mut writer = File::create(&copy_path)?;
+                        let mut copied = 0u64;
+                        let mut buffer = [0u8; 512 * 1024];
+                        loop {
+                            ensure!(!*copy_cancel.borrow(), "Cancelled");
+                            let read = std::io::Read::read(&mut reader, &mut buffer)?;
+                            if read == 0 {
+                                break;
+                            }
+                            std::io::Write::write_all(&mut writer, &buffer[..read])?;
+                            copied += read as u64;
+                            let _ = copy_events.send(Progress::Bytes(index, copied));
+                        }
+                        writer.sync_all()?;
+                        ensure!(
+                            copied == metadata.len(),
+                            "Selected file changed while copying"
+                        );
+                        Ok((
+                            metadata.len(),
+                            aws_sdk_s3::primitives::DateTime::from_secs(modified.as_secs() as i64)
+                                .to_string(),
+                            key,
+                        ))
+                    })
+                    .await??;
+                let _ = events.send(Progress::WaitingForVerification(index));
+                // Copies overlap, but only one archive consumes verification CPU/I/O.
+                let permit = verifier.acquire_owned().await?;
+                let record = tokio::task::spawn_blocking(move || -> Result<Record> {
+                    let _permit = permit;
+                    ensure!(!*check_cancel.borrow(), "Cancelled");
+                    let _ = events.send(Progress::Verifying(index));
+                    let before = file_time(&path, size)?;
+                    let digest = archive_check::verify_with_progress(
+                        &path,
+                        index,
+                        &check_cancel,
+                        |bytes| {
+                            let _ = events.send(Progress::VerificationBytes(index, bytes, size));
+                        },
+                    )?;
+                    let after = file_time(&path, size)?;
+                    ensure!(before == after, "File changed during verification");
+                    let _ = events.send(Progress::Verified(index));
+                    Ok(Record {
+                        key,
+                        size,
+                        modified,
+                        etag: None,
+                        sha256: digest,
+                        local_modified: Some(after),
+                        verification_error: None,
+                    })
+                })
+                .await??;
+                Ok::<_, anyhow::Error>((index, record))
+            });
+        }
+        drop(events);
+        let records = collect_records(tasks, receiver, &control, &mut progress).await?;
+        anyhow::ensure!(!*cancel.borrow(), "Cancelled");
+        let pair = Pair {
+            generation: pending.generation.clone(),
+            origin: Origin::Imported,
+            records,
+        };
+        publish_pair(pending, pair, &control, &mut progress).await
+    }
+    .await;
+    result.map_err(|error: anyhow::Error| {
+        if control.cancelled() {
+            DownloadError::Cancelled
+        } else {
+            DownloadError::Failed(format!("{error:#}"))
+        }
+    })
+}
+
+/// Joins both workers, forwarding their progress. Cooperatively stops and joins
+/// every worker before Pending can remove its directory; aborting a task would
+/// leave its blocking verifier running.
+async fn collect_records(
+    mut tasks: tokio::task::JoinSet<anyhow::Result<(usize, Record)>>,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<Progress>,
+    control: &UpdateControl,
+    progress: &mut impl FnMut(Progress),
+) -> Result<[Record; 2]> {
+    let mut records = [None, None];
+    let mut failure = None;
+    while !tasks.is_empty() {
+        tokio::select! {
+            Some(event) = receiver.recv() => progress(event),
+            Some(result) = tasks.join_next() => {
+                match result.map_err(anyhow::Error::from).and_then(|result| result) {
+                    Ok((index, record)) => records[index] = Some(record),
+                    Err(error) => {
+                        if failure.is_none() {
+                            failure = Some(error);
+                            // Stop siblings without marking an internal error as user cancellation.
+                            control.sender.send_replace(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(event) = receiver.recv().await {
+        progress(event);
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(records.map(|record| record.expect("Both backup workers succeeded")))
+}
+
+/// Waits for every reader lease, then atomically publishes files and manifest.
+async fn publish_pair(
+    pending: Pending,
+    pair: Pair,
+    control: &UpdateControl,
+    progress: &mut impl FnMut(Progress),
+) -> Result<Snapshot> {
+    progress(Progress::WaitingForReaders);
+    let publication = loop {
+        ensure!(!control.cancelled(), "Cancelled");
+        match pending.cache.named_lock(".lock", false) {
+            Ok(lock) => break Some(lock),
+            Err(error) => {
+                if !error.chain().any(|error| {
+                    matches!(
+                        error.downcast_ref::<std::fs::TryLockError>(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    )
+                }) {
+                    return Err(error);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    };
+    control.begin_publish()?;
+    progress(Progress::Publishing);
+    tokio::task::spawn_blocking(move || {
+        let _publication = publication;
+        let mut pending = pending;
+        pending.publish(pair)
+    })
+    .await?
 }
 
 // Read-only archive checks; only verification metadata is updated after completion.
@@ -893,6 +1046,76 @@ mod tests {
             cache.load(DEFAULT)?.pair.unwrap().generation,
             first.generation
         );
+        fs::remove_dir_all(cache.database.parent().unwrap())?;
+        Ok(())
+    }
+    fn import_sources(cache: &Cache) -> Result<[PathBuf; 2]> {
+        let directory = cache
+            .database
+            .parent()
+            .unwrap()
+            .join("import-sources")
+            .join(format!("{}", SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&directory)?;
+        let files = [
+            directory.join("in-clickhouse.tar.zst"),
+            directory.join("in-mysql.xbstream.zst"),
+        ];
+        fs::write(&files[0], fixtures::compress(&fixtures::tar_bytes()))?;
+        fs::write(&files[1], fixtures::compress(&fixtures::xb_bytes()))?;
+        Ok(files)
+    }
+    #[tokio::test]
+    async fn imported_local_files_publish_an_imported_pair() -> Result<()> {
+        let cache = cache("import");
+        let sources = import_sources(&cache)?;
+        let snapshot = import(
+            cache.clone(),
+            DEFAULT,
+            sources,
+            UpdateControl::new(),
+            |_| {},
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(!snapshot.missing());
+        assert!(snapshot.imported());
+        let loaded = cache.load(DEFAULT)?;
+        assert!(!loaded.missing());
+        assert!(loaded.imported());
+        let lease = cache.lease(DEFAULT)?;
+        assert_eq!(lease.pair.origin, Origin::Imported);
+        // The selected source files stay untouched.
+        assert!(lease.pair.records[0].key.contains("clickhouse"));
+        assert!(lease.pair.records[1].key.contains("mysql"));
+        fs::remove_dir_all(cache.database.parent().unwrap())?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn failed_import_preserves_the_previous_pair() -> Result<()> {
+        let cache = cache("import-failure");
+        let config = StorageConfig::default();
+        let old = install(&cache, DEFAULT, &config)?.pair.unwrap();
+        let sources = import_sources(&cache)?;
+        fs::write(&sources[0], fixtures::compress(b"not a tar archive"))?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            import(
+                cache.clone(),
+                DEFAULT,
+                sources,
+                UpdateControl::new(),
+                |_| {},
+            ),
+        )
+        .await?;
+        assert!(matches!(result, Err(DownloadError::Failed(_))));
+        assert_no_pending(&cache)?;
+        assert_eq!(
+            cache.load(DEFAULT)?.pair.unwrap().generation,
+            old.generation
+        );
+        assert!(cache.root.join(&old.generation).exists());
         fs::remove_dir_all(cache.database.parent().unwrap())?;
         Ok(())
     }

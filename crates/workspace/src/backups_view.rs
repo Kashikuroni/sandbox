@@ -42,6 +42,7 @@ enum Event {
     Listed(usize, Result<Option<Backup>, String>),
     Progress(Progress),
     Finished(Result<Snapshot, DownloadError>),
+    ImportFinished(Result<Snapshot, DownloadError>),
     IntegrityFinished(Result<Snapshot, DownloadError>),
 }
 pub struct BackupsView {
@@ -60,6 +61,7 @@ pub struct BackupsView {
     integrity_check: bool,
     cancelling: bool,
     publishing: bool,
+    import_sizes: Option<[u64; 2]>,
     message: Option<String>,
 }
 impl BackupsView {
@@ -116,6 +118,7 @@ impl BackupsView {
             integrity_check: false,
             cancelling: false,
             publishing: false,
+            import_sizes: None,
             message: None,
         };
         view.check(cx);
@@ -210,6 +213,73 @@ impl BackupsView {
         }
         cx.notify();
     }
+    fn import_files(&mut self, cx: &mut Context<Self>) {
+        if self.busy() || self.cache.is_none() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Choose clickhouse.tar.zst and mysql.xbstream.zst".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return, // The dialog was cancelled.
+                Ok(Err(error)) => {
+                    let _ = view.update(cx, |view, cx| {
+                        view.message = Some(format!("Could not open the file dialog: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let Some(files) = classify_import(&paths) else {
+                let _ = view.update(cx, |view, cx| {
+                    view.message = Some(
+                        "Choose exactly two archives: clickhouse.tar.zst and mysql.xbstream.zst."
+                            .into(),
+                    );
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = view.update(cx, |view, cx| view.start_import(files, cx));
+        })
+        .detach();
+    }
+    fn start_import(&mut self, files: [std::path::PathBuf; 2], cx: &mut Context<Self>) {
+        self.cancelling = false;
+        self.publishing = false;
+        self.message = None;
+        for row in &mut self.rows {
+            row.transfer = Transfer::Idle;
+        }
+        self.import_sizes = Some(std::array::from_fn(|index| {
+            std::fs::metadata(&files[index]).map_or(0, |meta| meta.len())
+        }));
+        let events = self.events.clone();
+        let finish = self.events.clone();
+        match self.service.import(
+            &self.project.id,
+            files,
+            move |event| {
+                let _ = events.send(Event::Progress(event));
+            },
+            move |result| {
+                let _ = finish.send(Event::ImportFinished(result));
+            },
+        ) {
+            Ok(control) => self.cancel = Some(control),
+            Err(error) => {
+                self.import_sizes = None;
+                self.message = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
     fn verify_integrity(&mut self, cx: &mut Context<Self>) {
         if self.busy() || self.local.pair.is_none() {
             return;
@@ -299,7 +369,9 @@ impl BackupsView {
                     self.rows[index].transfer = Transfer::WaitingForVerification;
                 }
                 Progress::Verifying(index) => {
-                    let total = if self.integrity_check {
+                    let total = if let Some(sizes) = self.import_sizes {
+                        sizes[index]
+                    } else if self.integrity_check {
                         self.local
                             .pair
                             .as_ref()
@@ -368,6 +440,7 @@ impl BackupsView {
                 self.cancel = None;
                 self.cancelling = false;
                 self.publishing = false;
+                self.import_sizes = None;
                 for row in &mut self.rows {
                     row.transfer = Transfer::Idle;
                 }
@@ -391,13 +464,54 @@ impl BackupsView {
                     }
                 }
             }
+            Event::ImportFinished(result) => {
+                self.cancel = None;
+                self.cancelling = false;
+                self.publishing = false;
+                self.import_sizes = None;
+                for row in &mut self.rows {
+                    row.transfer = Transfer::Idle;
+                }
+                match result {
+                    Ok(local) => {
+                        self.local = local;
+                        self.local_error = None;
+                        self.message = Some("Both archives imported and verified.".into());
+                        tracing::info!(target:"app::download","Imported backup pair activated");
+                    }
+                    Err(DownloadError::Cancelled) => {
+                        self.message =
+                            Some("Import cancelled. Current local backups are unchanged.".into());
+                        tracing::info!(target:"app::download","Backup import cancelled");
+                    }
+                    Err(DownloadError::Failed(error)) => {
+                        tracing::error!(target:"app::download",%error,"Backup import failed; previous pair retained");
+                        self.message = Some(format!(
+                            "Import failed: {error}. Current local backups are unchanged."
+                        ));
+                    }
+                }
+            }
         }
     }
     fn row_status(&self, index: usize) -> &str {
         let row = &self.rows[index];
+        let importing = self.import_sizes.is_some();
         match row.transfer {
-            Transfer::Running { .. } => return "Downloading…",
-            Transfer::WaitingForVerification => return "Downloaded · waiting for verification",
+            Transfer::Running { .. } => {
+                return if importing {
+                    "Copying…"
+                } else {
+                    "Downloading…"
+                };
+            }
+            Transfer::WaitingForVerification => {
+                return if importing {
+                    "Copied · waiting for verification"
+                } else {
+                    "Downloaded · waiting for verification"
+                };
+            }
             Transfer::Verifying { .. } => return "Verifying archive…",
             Transfer::VerificationFailed => return "Verification failed",
             Transfer::Verified => {
@@ -421,6 +535,8 @@ impl BackupsView {
             "Local file changed · verify or download"
         } else if !self.local.valid[index] {
             "Not downloaded"
+        } else if self.local.imported() {
+            "Imported from local files"
         } else if row.remote.is_none() {
             "No backup in S3"
         } else if self.local.pair.as_ref().is_some_and(|pair| {
@@ -629,7 +745,9 @@ impl BackupsView {
         let progress = match row.transfer {
             Transfer::Running { bytes, speed, .. } => Some((
                 bytes,
-                row.remote.as_ref().map_or(0, |backup| backup.size),
+                self.import_sizes
+                    .map_or(0, |sizes| sizes[index])
+                    .max(row.remote.as_ref().map_or(0, |backup| backup.size)),
                 Some(speed),
             )),
             Transfer::Verifying { bytes, total } => Some((bytes, total, None)),
@@ -825,6 +943,14 @@ impl Render for BackupsView {
                         .tooltip(move |_, cx| cx.new(|_| RefreshTooltip(palette)).into()),
                     )
                     .child(control(
+                        "import-backups",
+                        "Import…",
+                        palette,
+                        !self.busy() && self.cache.is_some(),
+                        cx,
+                        |view, _, cx| view.import_files(cx),
+                    ))
+                    .child(control(
                         "download-backups",
                         label,
                         palette,
@@ -863,6 +989,28 @@ impl Render for BackupsView {
             }))
             .children((0..2).map(|index| self.row(index, palette, cx)))
     }
+}
+
+/// Maps two files chosen in the dialog to the [ClickHouse, MySQL] pair slots by name.
+fn classify_import(paths: &[std::path::PathBuf]) -> Option<[std::path::PathBuf; 2]> {
+    if paths.len() != 2 {
+        return None;
+    }
+    let name = |path: &std::path::PathBuf| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let clickhouse = paths
+        .iter()
+        .find(|path| name(path).contains("clickhouse"))
+        .cloned()?;
+    let mysql = paths
+        .iter()
+        .find(|path| name(path).contains("mysql") || name(path).contains("xbstream"))
+        .cloned()?;
+    (clickhouse != mysql).then_some([clickhouse, mysql])
 }
 
 fn compact_metadata(timestamp: &str, size: u64) -> String {
