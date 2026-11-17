@@ -454,6 +454,7 @@ impl Workspace {
                         id: id.clone(),
                         name,
                         s3_prefix: prefix,
+                        backups_dir: None,
                     };
                     match self.application.create_project(&project) {
                         Ok(_) => {

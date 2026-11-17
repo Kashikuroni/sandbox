@@ -124,7 +124,7 @@ impl Cache {
     fn connection(&self) -> Result<Connection> {
         let db = Connection::open(&self.database)?;
         db.busy_timeout(std::time::Duration::from_secs(3))?;
-        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS backup_pair (project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);")?;
+        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS backup_pair (project_id TEXT PRIMARY KEY, root TEXT NOT NULL DEFAULT '', manifest TEXT NOT NULL);")?;
         Ok(db)
     }
     fn lock(&self) -> Result<File> {

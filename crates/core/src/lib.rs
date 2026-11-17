@@ -79,12 +79,15 @@ pub struct StorageConfig {
 pub const DEFAULT_PROJECT_ID: &str = "default";
 
 /// A named backup set with its own S3 prefix and sandbox. The id is stable while the
-/// display name can change; the prefix is empty for the implicit default project.
+/// display name can change. `backups_dir` points the pair's archives at a project
+/// folder instead of the application's backup directory.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Project {
     pub id: String,
     pub name: String,
     pub s3_prefix: String,
+    #[serde(default)]
+    pub backups_dir: Option<std::path::PathBuf>,
 }
 
 impl Project {
@@ -93,6 +96,7 @@ impl Project {
             id: DEFAULT_PROJECT_ID.into(),
             name: "Default".into(),
             s3_prefix: String::new(),
+            backups_dir: None,
         }
     }
     /// Full S3 key prefix for a source: `demo/` + `ch/` -> `demo/ch/`.

@@ -15,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 #[derive(Clone)]
 pub struct Catalog {
@@ -104,8 +104,8 @@ impl Catalog {
                 "CREATE TABLE IF NOT EXISTS installation(id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, password TEXT NOT NULL, root_password TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS storage(id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT NOT NULL, bucket TEXT NOT NULL, region TEXT NOT NULL, access_key TEXT NOT NULL, secret_key TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, json TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS backup_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '', backups_dir TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS backup_pair(project_id TEXT PRIMARY KEY, root TEXT NOT NULL DEFAULT '', manifest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);",
             )?;
             let identity = (
@@ -118,41 +118,55 @@ impl Catalog {
                 params![identity.0, identity.1, identity.2],
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO project VALUES(?1,'Default','')",
+                "INSERT OR IGNORE INTO project VALUES(?1,'Default','','')",
                 params![DEFAULT_PROJECT_ID],
             )?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
-        } else if version == 1 {
-            // The single-profile v1 file folds into the implicit default project.
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute_batch(
-                "CREATE TABLE project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '');
-                CREATE TABLE project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);",
-            )?;
-            if table(&tx, "backup_pair")? {
+        } else {
+            if version == 1 {
+                // The single-profile v1 file folds into the implicit default project.
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 tx.execute_batch(
-                    "CREATE TABLE migrated_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);
-                    INSERT INTO migrated_pair(project_id,manifest) SELECT 'default',manifest FROM backup_pair;
-                    DROP TABLE backup_pair;
-                    ALTER TABLE migrated_pair RENAME TO backup_pair;",
+                    "CREATE TABLE project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '');
+                    CREATE TABLE project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);",
                 )?;
-            } else {
-                tx.execute_batch(
-                    "CREATE TABLE backup_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);",
+                if table(&tx, "backup_pair")? {
+                    tx.execute_batch(
+                        "CREATE TABLE migrated_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+                        INSERT INTO migrated_pair(project_id,manifest) SELECT 'default',manifest FROM backup_pair;
+                        DROP TABLE backup_pair;
+                        ALTER TABLE migrated_pair RENAME TO backup_pair;",
+                    )?;
+                } else {
+                    tx.execute_batch(
+                        "CREATE TABLE backup_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);",
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO project VALUES(?1,'Default','')",
+                    params![DEFAULT_PROJECT_ID],
                 )?;
+                tx.execute(
+                    "INSERT INTO project_state(project_id,state) SELECT ?1,json FROM settings WHERE key='sandbox_state'",
+                    params![DEFAULT_PROJECT_ID],
+                )?;
+                tx.execute("DELETE FROM settings WHERE key='sandbox_state'", [])?;
+                tx.pragma_update(None, "user_version", 2)?;
+                tx.commit()?;
             }
-            tx.execute(
-                "INSERT INTO project VALUES(?1,'Default','')",
-                params![DEFAULT_PROJECT_ID],
-            )?;
-            tx.execute(
-                "INSERT INTO project_state(project_id,state) SELECT ?1,json FROM settings WHERE key='sandbox_state'",
-                params![DEFAULT_PROJECT_ID],
-            )?;
-            tx.execute("DELETE FROM settings WHERE key='sandbox_state'", [])?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-            tx.commit()?;
+            let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version == 2 {
+                // v3 adds per-project backup directories; existing pairs live in the
+                // application's backup root (empty string).
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute_batch(
+                    "ALTER TABLE project ADD COLUMN backups_dir TEXT NOT NULL DEFAULT '';
+                    ALTER TABLE backup_pair ADD COLUMN root TEXT NOT NULL DEFAULT '';",
+                )?;
+                tx.pragma_update(None, "user_version", VERSION)?;
+                tx.commit()?;
+            }
         }
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
@@ -207,13 +221,16 @@ impl Catalog {
     }
     pub fn projects(&self) -> Result<Vec<Project>> {
         let db = self.db()?;
-        let mut statement = db.prepare("SELECT id,name,s3_prefix FROM project ORDER BY id")?;
+        let mut statement =
+            db.prepare("SELECT id,name,s3_prefix,backups_dir FROM project ORDER BY id")?;
         let projects = statement
             .query_map([], |row| {
+                let backups_dir: String = row.get(3)?;
                 Ok(Project {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     s3_prefix: row.get(2)?,
+                    backups_dir: (!backups_dir.is_empty()).then(|| PathBuf::from(backups_dir)),
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;
@@ -228,19 +245,27 @@ impl Catalog {
             !project.name.trim().is_empty(),
             "Project name must not be empty"
         );
+        ensure!(
+            project
+                .backups_dir
+                .as_ref()
+                .is_none_or(|dir| dir.is_absolute()),
+            "The backups directory must be an absolute path"
+        );
+        let backups_dir = project
+            .backups_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default();
         self.db()?.execute(
-            "INSERT INTO project(id,name,s3_prefix) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET name=excluded.name,s3_prefix=excluded.s3_prefix",
-            params![project.id, project.name.trim(), project.s3_prefix],
+            "INSERT INTO project(id,name,s3_prefix,backups_dir) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,s3_prefix=excluded.s3_prefix,backups_dir=excluded.backups_dir",
+            params![project.id, project.name.trim(), project.s3_prefix, backups_dir],
         )?;
         Ok(())
     }
     /// Removes the project's catalog rows; cached archives and Docker resources are
-    /// cleaned by their owners. The implicit default project is not deletable.
+    /// cleaned by their owners.
     pub fn delete_project(&self, id: &str) -> Result<()> {
-        ensure!(
-            id != DEFAULT_PROJECT_ID,
-            "The default project cannot be deleted"
-        );
         let db = self.db()?;
         db.execute("DELETE FROM backup_pair WHERE project_id=?1", params![id])?;
         db.execute("DELETE FROM project_state WHERE project_id=?1", params![id])?;
@@ -362,20 +387,28 @@ mod tests {
             id: "demo".into(),
             name: "Demo".into(),
             s3_prefix: "demo/".into(),
+            backups_dir: Some(PathBuf::from("/tmp/demo-backups")),
         })?;
         let projects = catalog.projects()?;
         assert_eq!(projects.len(), 2);
         assert_eq!(projects[1].s3_prefix, "demo/");
+        assert_eq!(
+            projects[1].backups_dir,
+            Some(PathBuf::from("/tmp/demo-backups"))
+        );
         catalog.save_project(&Project {
             id: "demo".into(),
             name: "Renamed".into(),
             s3_prefix: "demo/".into(),
+            backups_dir: Some(PathBuf::from("/tmp/demo-backups")),
         })?;
         assert_eq!(catalog.projects()?[1].name, "Renamed");
         assert!(catalog.delete_project("demo").is_ok());
         assert!(catalog.backup_manifest("demo")?.is_none());
         assert_eq!(catalog.projects()?, vec![Project::default_project()]);
-        assert!(catalog.delete_project(DEFAULT_PROJECT_ID).is_err());
+        // No project is special anymore: the migrated default is deletable too.
+        assert!(catalog.delete_project(DEFAULT_PROJECT_ID).is_ok());
+        assert!(catalog.projects()?.is_empty());
         Ok(())
     }
     #[test]
@@ -426,6 +459,67 @@ mod tests {
         }
         let catalog = Catalog::open(path)?;
         catalog_roundtrip(catalog)?;
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn v2_database_gains_backup_directories_and_roots() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("sandbox-catalog-v2-{}", crate::docker::nonce()?));
+        fs::create_dir_all(&root)?;
+        let path = root.join("application.sqlite3");
+        {
+            let db = Connection::open(&path)?;
+            let owner = crate::docker::nonce()?;
+            let password = crate::docker::nonce()?;
+            let root_password = crate::docker::nonce()?;
+            db.execute_batch(&format!(
+                "CREATE TABLE installation(id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, password TEXT NOT NULL, root_password TEXT NOT NULL);
+                CREATE TABLE storage(id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT NOT NULL, bucket TEXT NOT NULL, region TEXT NOT NULL, access_key TEXT NOT NULL, secret_key TEXT NOT NULL);
+                CREATE TABLE settings(key TEXT PRIMARY KEY, json TEXT NOT NULL);
+                CREATE TABLE project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '');
+                CREATE TABLE backup_pair(project_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+                CREATE TABLE project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+                INSERT INTO installation VALUES(1,'{owner}','{password}','{root_password}');
+                INSERT INTO project VALUES('demo','Demo','demo/');
+                INSERT INTO backup_pair VALUES('demo','{{\"generation\":\"pair-1-1-1\"}}');
+                INSERT INTO project_state VALUES('demo','{{}}');
+                PRAGMA user_version=2;",
+            ))?;
+        }
+        let catalog = Catalog::open(path.clone())?;
+        let projects = catalog.projects()?;
+        assert_eq!(
+            projects,
+            vec![Project {
+                id: "demo".into(),
+                name: "Demo".into(),
+                s3_prefix: "demo/".into(),
+                backups_dir: None,
+            }]
+        );
+        assert_eq!(
+            catalog.backup_manifest("demo")?.as_deref(),
+            Some(r#"{"generation":"pair-1-1-1"}"#)
+        );
+        let db = Connection::open(&path)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT root FROM backup_pair WHERE project_id='demo'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "",
+            "pre-v3 pairs keep the application backup root"
+        );
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            VERSION
+        );
+        drop(db);
+        drop(catalog);
+        Catalog::open(path)?;
         fs::remove_dir_all(root)?;
         Ok(())
     }
