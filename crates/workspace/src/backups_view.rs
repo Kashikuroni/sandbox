@@ -1,7 +1,7 @@
 use crate::theme::ThemePalette as _;
 use crate::{
     backup_cache::{self, Cache, Progress, SOURCES, Snapshot},
-    backups::{Backup, DownloadError, StorageConfig, format_size},
+    backups::{Backup, DownloadError, format_size},
     icons::Icon,
     theme::{Palette, ThemeMode},
 };
@@ -46,7 +46,6 @@ enum Event {
     IntegrityFinished(Result<Snapshot, DownloadError>),
 }
 pub struct BackupsView {
-    config: StorageConfig,
     service: Arc<Service>,
     revision: u64,
     project: Project,
@@ -76,7 +75,6 @@ impl BackupsView {
                         let revision = view.service.revision.load(Ordering::Acquire);
                         if revision != view.revision && !view.busy() {
                             view.revision = revision;
-                            view.config = view.service.storage();
                             view.check(cx);
                         }
                         if pending.is_empty() {
@@ -97,7 +95,6 @@ impl BackupsView {
         let cache = service.cache_for(&Project::default_project()).ok();
         let local_error = None;
         let mut view = Self {
-            config: service.storage(),
             revision: service.revision.load(Ordering::Acquire),
             service,
             theme,
@@ -127,9 +124,6 @@ impl BackupsView {
     pub fn busy(&self) -> bool {
         self.cancel.is_some() || self.local_loading || self.rows.iter().any(|row| row.loading)
     }
-    pub fn service(&self) -> Arc<Service> {
-        self.service.clone()
-    }
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -157,8 +151,12 @@ impl BackupsView {
         Some([self.rows[0].remote.clone()?, self.rows[1].remote.clone()?])
     }
     fn current(&self) -> bool {
-        self.remote()
-            .is_some_and(|remote| self.local.current(&self.config, &remote))
+        self.remote().is_some_and(|remote| {
+            self.project
+                .storage
+                .as_ref()
+                .is_some_and(|config| self.local.current(config, &remote))
+        })
     }
     fn actionable(&self) -> bool {
         !self.busy()
@@ -199,7 +197,9 @@ impl BackupsView {
             self.local_loading = false;
             self.local_error = Some(error.to_string());
         }
-        self.check_remote();
+        if self.project.storage.is_some() {
+            self.check_remote();
+        }
         cx.notify();
     }
     fn download(&mut self, cx: &mut Context<Self>) {
@@ -556,14 +556,18 @@ impl BackupsView {
             "Not downloaded"
         } else if self.local.imported() {
             "Imported from local files"
+        } else if self.project.storage.is_none() {
+            "S3 not configured · import local files"
         } else if row.remote.is_none() {
             "No backup in S3"
         } else if self.local.pair.as_ref().is_some_and(|pair| {
-            pair.origin == backup_cache::Origin::new(&self.config)
-                && row
-                    .remote
-                    .as_ref()
-                    .is_some_and(|remote| pair.records[index].matches(remote))
+            self.project.storage.as_ref().is_some_and(|config| {
+                pair.origin == backup_cache::Origin::new(config)
+                    && row
+                        .remote
+                        .as_ref()
+                        .is_some_and(|remote| pair.records[index].matches(remote))
+            })
         }) {
             "Up to date"
         } else {
@@ -585,7 +589,9 @@ impl BackupsView {
         } else {
             "Missing".into()
         };
-        let remote_summary = if row.loading {
+        let remote_summary = if self.project.storage.is_none() {
+            "Not configured".into()
+        } else if row.loading {
             "Checking…".into()
         } else if row.error.is_some() {
             "Unavailable".into()
@@ -708,12 +714,15 @@ impl BackupsView {
                     palette,
                     index,
                     "Source",
-                    format!(
-                        "{}/{}/{}",
-                        self.config.endpoint.trim_end_matches('/'),
-                        self.config.bucket,
-                        SOURCES[index].1
-                    ),
+                    match &self.project.storage {
+                        Some(config) => format!(
+                            "{}/{}/{}",
+                            config.endpoint.trim_end_matches('/'),
+                            config.bucket,
+                            SOURCES[index].1
+                        ),
+                        None => "S3 not configured".into(),
+                    },
                 ));
             if let Some(remote) = &row.remote {
                 details = details
@@ -900,6 +909,8 @@ impl Render for BackupsView {
             } else {
                 "Cancel"
             }
+        } else if self.project.storage.is_none() {
+            "No S3 connection"
         } else if self.local.missing() {
             "Download"
         } else if self.current() {

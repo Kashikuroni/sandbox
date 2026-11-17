@@ -74,6 +74,12 @@ impl Runtime {
         let backups = Backups::new(catalog.clone(), operations.clone())?;
         let mut controllers = BTreeMap::new();
         for project in catalog.projects()? {
+            if let Some(storage) = &project.storage {
+                sandbox_telemetry::logging::register_credentials(
+                    &storage.access_key,
+                    &storage.secret_key,
+                );
+            }
             let manager = Manager::open(
                 catalog.clone(),
                 &project,
@@ -128,6 +134,12 @@ impl Runtime {
     }
     pub fn create_project(self: &Arc<Self>, project: &Project) -> Result<Arc<Manager>> {
         self.catalog.save_project(project)?;
+        if let Some(storage) = &project.storage {
+            sandbox_telemetry::logging::register_credentials(
+                &storage.access_key,
+                &storage.secret_key,
+            );
+        }
         ensure!(
             self.manager_for(&project.id).is_none(),
             "Project is already open"

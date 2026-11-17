@@ -289,7 +289,6 @@ impl Workspace {
             return;
         }
         let model = self.settings_model.clone();
-        let backups = self.backups.read(cx).service();
         let bounds = Bounds::centered(None, size(px(1000.), px(740.)), cx);
         match cx.open_window(
             WindowOptions {
@@ -302,9 +301,7 @@ impl Workspace {
                 }),
                 ..Default::default()
             },
-            |window, cx| {
-                cx.new(|cx| settings_view::SettingsWindow::new(model, backups, window, cx))
-            },
+            |window, cx| cx.new(|cx| settings_view::SettingsWindow::new(model, window, cx)),
         ) {
             Ok(handle) => {
                 self.settings_window = Some(handle);
@@ -1150,9 +1147,6 @@ pub fn run() {
     );
     if let Err(error) = preferences {
         tracing::error!(target:"app::settings", %error, "Could not load settings; defaults applied");
-    }
-    if let Ok(Some(config)) = database::load_storage() {
-        logging::register_credentials(&config.access_key, &config.secret_key);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

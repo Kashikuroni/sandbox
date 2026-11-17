@@ -494,7 +494,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "Requires saved application credentials and network access; reads object metadata only"]
     async fn live_rustfs_lists_both_prefixes() -> Result<()> {
-        let config = crate::database::load_storage()?.unwrap_or_default();
+        let catalog = sandbox_platform::catalog::Catalog::open(crate::database::database_path()?)?;
+        let config = catalog
+            .projects()?
+            .into_iter()
+            .find_map(|project| project.storage)
+            .context("No project with a saved S3 connection")?;
         let client = config.client().await?;
         for prefix in ["ch/", "mysql/"] {
             let backup = latest_backup(&client, &config.bucket, prefix).await?;

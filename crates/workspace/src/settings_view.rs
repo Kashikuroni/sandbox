@@ -1,28 +1,24 @@
 use crate::theme::ThemePalette as _;
 use crate::{
-    backups::StorageConfig,
     logging,
     settings::{Settings, SettingsModel},
     text_input::{Edited, TextInput},
     theme::{Palette, ThemeMode},
 };
 use gpui::{Context, Div, Entity, FocusHandle, Render, Stateful, Window, div, prelude::*, px, rgb};
-use sandbox_backups::service::Service;
 use sandbox_ui::selectable_text::SelectableText;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Appearance,
-    Storage,
     Logging,
 }
 impl Section {
-    const ALL: [Self; 3] = [Self::Appearance, Self::Storage, Self::Logging];
+    const ALL: [Self; 2] = [Self::Appearance, Self::Logging];
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
-            Self::Storage => "Storage",
             Self::Logging => "Logging",
         }
     }
@@ -41,11 +37,8 @@ enum Confirmation {
 
 pub struct SettingsWindow {
     model: Entity<SettingsModel>,
-    backups: Arc<Service>,
     section: Section,
     search: Entity<TextInput>,
-    storage: [Entity<TextInput>; 5],
-    saved_storage: [String; 5],
     logs: [Entity<TextInput>; 4],
     editor: Entity<TextInput>,
     json_mode: bool,
@@ -58,28 +51,11 @@ pub struct SettingsWindow {
     log_errors: [Option<String>; 4],
 }
 impl SettingsWindow {
-    pub fn new(
-        model: Entity<SettingsModel>,
-        backups: Arc<Service>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(model: Entity<SettingsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = model.read(cx).value.clone();
         let theme = settings.theme;
         let search = cx.new(|cx| TextInput::search(theme, cx));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        let config = backups.storage();
-        let message = None;
-        let saved_storage = [
-            config.endpoint,
-            config.bucket,
-            config.region,
-            config.access_key,
-            config.secret_key,
-        ];
-        let storage = std::array::from_fn(|index| {
-            cx.new(|cx| TextInput::new(saved_storage[index].clone(), index >= 3, theme, cx))
-        });
         let values = log_values(&settings);
         let logs = values.map(|value| cx.new(|cx| TextInput::new(value, false, theme, cx)));
         for (index, field) in logs.iter().enumerate() {
@@ -129,15 +105,12 @@ impl SettingsWindow {
         .detach();
         Self {
             model,
-            backups,
             section: Section::Appearance,
             search,
-            storage,
-            saved_storage,
             logs,
             editor,
             json_mode: false,
-            message,
+            message: None,
             focus,
             modal: None,
             modal_focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -147,12 +120,7 @@ impl SettingsWindow {
         }
     }
     fn set_input_theme(&self, theme: ThemeMode, cx: &mut Context<Self>) {
-        for field in self
-            .storage
-            .iter()
-            .chain(self.logs.iter())
-            .chain([&self.search, &self.editor])
-        {
+        for field in self.logs.iter().chain([&self.search, &self.editor]) {
             field.update(cx, |field, cx| field.set_theme(theme, cx));
         }
     }
@@ -173,11 +141,6 @@ impl SettingsWindow {
                 !logging_edit(settings, index, &field.read(cx).value())
                     .is_ok_and(|edited| edited == *settings)
             })
-            || self
-                .storage
-                .iter()
-                .zip(&self.saved_storage)
-                .any(|(field, value)| field.read(cx).value() != *value)
     }
     fn sync_fields(&self, cx: &mut Context<Self>) {
         let settings = self.model.read(cx).value.clone();
@@ -225,9 +188,6 @@ impl SettingsWindow {
         self.log_save_tasks = std::array::from_fn(|_| None);
         self.log_errors = std::array::from_fn(|_| None);
         self.sync_fields(cx);
-        for (field, value) in self.storage.iter().zip(&self.saved_storage) {
-            field.update(cx, |field, cx| field.set_value(value.clone(), cx));
-        }
         self.navigate(destination, window, cx);
     }
     fn save(&mut self, settings: Settings, cx: &mut Context<Self>) -> bool {
@@ -282,30 +242,6 @@ impl SettingsWindow {
             Err(error) => Some(error.to_string()),
         };
         // Do not replace input values: edits must preserve selection, caret, and focus.
-        cx.notify();
-    }
-    fn save_storage(&mut self, cx: &mut Context<Self>) {
-        let values: [String; 5] = std::array::from_fn(|index| self.storage[index].read(cx).value());
-        let config = StorageConfig {
-            endpoint: values[0].trim().into(),
-            bucket: values[1].trim().into(),
-            region: values[2].trim().into(),
-            access_key: values[3].clone(),
-            secret_key: values[4].clone(),
-        };
-        self.message = Some(
-            match self
-                .backups
-                .configure(config)
-                .map_err(|error| error.to_string())
-            {
-                Ok(()) => {
-                    self.saved_storage = values;
-                    (false, "Project connection saved.".into())
-                }
-                Err(error) => (true, error),
-            },
-        );
         cx.notify();
     }
     fn maintenance(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -409,38 +345,6 @@ impl SettingsWindow {
                     }),
                 )),
             );
-        }
-        let mut storage_visible = false;
-        for (index, (title, description)) in [
-            ("Endpoint", "S3-compatible service URL."),
-            ("Bucket", "Bucket containing ch/ and mysql/ backups."),
-            ("Region", "Region used to sign S3 requests."),
-            ("Access key", "Saved locally on this computer."),
-            ("Secret key", "Saved locally on this computer."),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if self.matches(title, description, Section::Storage, cx) {
-                storage_visible = true;
-                rows.push(
-                    setting_row(title, description, palette).child(
-                        div()
-                            .w(px(280.))
-                            .flex_shrink_0()
-                            .child(self.storage[index].clone()),
-                    ),
-                );
-            }
-        }
-        if storage_visible {
-            rows.push(div().flex().justify_end().py_4().child(button(
-                "save-storage",
-                "Save connection",
-                palette,
-                cx,
-                |view, _, cx| view.save_storage(cx),
-            )));
         }
         for (index, (title, description)) in [
             (
@@ -683,7 +587,11 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|view, _: &crate::FocusPrevious, window, cx| { view.move_focus(true, window); cx.stop_propagation(); }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "s" && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control) && view.modal.is_none() {
-                    if view.json_mode { view.save_json(cx); } else { match view.section { Section::Storage => view.save_storage(cx), Section::Logging => view.flush_logging(cx), _ => {} } }
+                    if view.json_mode {
+                        view.save_json(cx);
+                    } else if view.section == Section::Logging {
+                        view.flush_logging(cx);
+                    }
                     cx.stop_propagation();
                 }
             }))

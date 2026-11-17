@@ -1,4 +1,4 @@
-//! Backup operations for the single storage profile. UI subscriptions do not own the work.
+//! Backup operations per project. UI subscriptions do not own the work.
 use crate::{
     backup_cache::{self, Cache, Progress, Snapshot, UpdateControl},
     backups::{self, Backup, DownloadError, StorageClient},
@@ -8,7 +8,7 @@ use sandbox_core::{
     Project, StorageConfig,
     operations::{Operation, Operations},
 };
-use sandbox_platform::{catalog::Catalog, database};
+use sandbox_platform::catalog::Catalog;
 use std::{
     path::PathBuf,
     sync::{
@@ -19,7 +19,6 @@ use std::{
 
 pub struct Service {
     database: PathBuf,
-    storage: Mutex<StorageConfig>,
     operations: Arc<Operations>,
     activity: Arc<AtomicUsize>,
     pub revision: AtomicU64,
@@ -41,11 +40,8 @@ impl Drop for Updating {
 
 impl Service {
     pub fn new(catalog: Catalog, operations: Arc<Operations>) -> Result<Arc<Self>> {
-        let storage = database::load_storage_at(&catalog.database)?.unwrap_or_default();
-        crate::logging::register_credentials(&storage.access_key, &storage.secret_key);
         Ok(Arc::new(Self {
             database: catalog.database,
-            storage: Mutex::new(storage),
             operations,
             activity: Arc::new(AtomicUsize::new(0)),
             revision: AtomicU64::new(0),
@@ -61,39 +57,15 @@ impl Service {
             None => Cache::for_database(self.database.clone()),
         }
     }
-    pub fn storage(&self) -> StorageConfig {
-        self.storage.lock().unwrap().clone()
-    }
-    fn reserve(&self) -> (StorageConfig, Activity) {
-        let storage = self.storage.lock().unwrap();
+    fn activity(&self) -> Activity {
         self.activity.fetch_add(1, Ordering::AcqRel);
-        (storage.clone(), Activity(self.activity.clone()))
+        Activity(self.activity.clone())
+    }
+    fn reserve(&self, storage: &StorageConfig) -> (StorageConfig, Activity) {
+        (storage.clone(), self.activity())
     }
     pub fn busy(&self) -> bool {
         self.activity.load(Ordering::Acquire) > 0
-    }
-    pub fn configure(&self, config: StorageConfig) -> Result<()> {
-        let mut storage = self.storage.lock().unwrap();
-        ensure!(
-            !self.busy(),
-            "Wait for the current backup operations before changing the connection"
-        );
-        ensure!(
-            !config.access_key.is_empty()
-                && !config.secret_key.is_empty()
-                && !config.bucket.trim().is_empty()
-                && !config.region.trim().is_empty(),
-            "Enter the bucket, region and both keys"
-        );
-        ensure!(
-            config.endpoint.starts_with("https://") || config.endpoint.starts_with("http://"),
-            "Storage endpoint must use HTTP(S)"
-        );
-        crate::logging::register_credentials(&config.access_key, &config.secret_key);
-        database::save_storage_at(&self.database, &config)?;
-        *storage = config;
-        self.revision.fetch_add(1, Ordering::Release);
-        Ok(())
     }
     /// Shared cache: serialize preparation, reuse manual updates, cancel only our own download.
     pub fn ensure_latest(
@@ -110,6 +82,9 @@ impl Service {
             ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
             Ok(())
         };
+        let Some(project_storage) = project.storage.clone() else {
+            anyhow::bail!("Configure the project's S3 connection or import backups locally")
+        };
         progress("Checking current backups…".into(), None);
         let _gate = loop {
             check()?;
@@ -121,7 +96,7 @@ impl Service {
                 }
             }
         };
-        let (storage, _activity) = self.reserve();
+        let (storage, _activity) = self.reserve(&project_storage);
         while self.update.lock().unwrap().get(&project.id).is_some() {
             check()?;
             std::thread::sleep(Duration::from_millis(100));
@@ -219,7 +194,7 @@ impl Service {
         project: &Project,
         finished: impl FnOnce(std::result::Result<Snapshot, String>) + Send + 'static,
     ) -> Result<()> {
-        let (_, activity) = self.reserve();
+        let activity = self.activity();
         let cache = self.cache_for(project)?;
         let project = project.id.clone();
         self.operations.spawn_blocking(
@@ -246,7 +221,11 @@ impl Service {
         finished: impl FnOnce(std::result::Result<Option<Backup>, String>) + Send + 'static,
     ) -> Result<()> {
         ensure!(index < 2, "Unknown backup source");
-        let (storage, activity) = self.reserve();
+        let storage = project
+            .storage
+            .clone()
+            .context("S3 connection is not configured")?;
+        let (storage, activity) = self.reserve(&storage);
         let prefix = project.prefix_for(backup_cache::SOURCES[index].1);
         self.operations.spawn("Check S3 backups",move |job|async move {
             let _activity=activity;let mut cancel=job.cancellation();
@@ -272,7 +251,11 @@ impl Service {
         update.insert(project.id.clone(), control.clone());
         drop(update);
         let release = Updating(self.clone(), project.id.clone());
-        let (storage, activity) = self.reserve();
+        let project_storage = project
+            .storage
+            .clone()
+            .context("S3 connection is not configured")?;
+        let (storage, activity) = self.reserve(&project_storage);
         let cache = self.cache_for(project)?;
         let id = project.id.clone();
         let action = control.clone();
@@ -301,7 +284,7 @@ impl Service {
         update.insert(project.id.clone(), control.clone());
         drop(update);
         let release = Updating(self.clone(), project.id.clone());
-        let (_, activity) = self.reserve();
+        let activity = self.activity();
         let cache = self.cache_for(project)?;
         let id = project.id.clone();
         let action = control.clone();
@@ -332,7 +315,7 @@ impl Service {
         update.insert(project.id.clone(), control.clone());
         drop(update);
         let release = Updating(self.clone(), project.id.clone());
-        let (_, activity) = self.reserve();
+        let activity = self.activity();
         let cache = self.cache_for(project)?;
         let id = project.id.clone();
         let action = control.clone();
@@ -380,12 +363,14 @@ mod tests {
             .unwrap()
             .insert("default".into(), foreign.clone());
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut project = Project::default_project();
+        project.storage = Some(StorageConfig::default());
         let (send, receive) = std::sync::mpsc::channel();
         let result = std::thread::scope(|scope| {
             let worker = service.clone();
             let signal = cancel.clone();
             let job = scope.spawn(move || {
-                worker.ensure_latest(&Project::default_project(), &signal, move |_, _| {
+                worker.ensure_latest(&project, &signal, move |_, _| {
                     let _ = send.send(());
                 })
             });
@@ -399,6 +384,30 @@ mod tests {
             "Waiting subscriber must not cancel the owner of a shared cache update"
         );
         drop(guard);
+        executor.block_on(operations.join());
+        drop(service);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_latest_requires_a_project_storage() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "sandbox-no-storage-{}",
+            sandbox_platform::docker::nonce()?
+        ));
+        let executor = tokio::runtime::Runtime::new()?;
+        let operations = Operations::new(executor.handle().clone());
+        let catalog = Catalog::open(root.join("application.sqlite3"))?;
+        let service = Service::new(catalog, operations.clone())?;
+        let error = service
+            .ensure_latest(
+                &Project::default_project(),
+                &std::sync::atomic::AtomicBool::new(false),
+                |_, _| {},
+            )
+            .expect_err("An import-only project cannot download from S3");
+        assert!(error.to_string().contains("S3 connection"), "{error:#}");
         executor.block_on(operations.join());
         drop(service);
         std::fs::remove_dir_all(root)?;
