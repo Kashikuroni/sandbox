@@ -124,7 +124,7 @@ impl BackupsView {
         view.check(cx);
         view
     }
-    fn busy(&self) -> bool {
+    pub fn busy(&self) -> bool {
         self.cancel.is_some() || self.local_loading || self.rows.iter().any(|row| row.loading)
     }
     pub fn service(&self) -> Arc<Service> {
@@ -132,6 +132,24 @@ impl BackupsView {
     }
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+    /// Switches the view to another project's cache slot and rechecks it.
+    pub fn set_project(&mut self, project: &Project, cx: &mut Context<Self>) {
+        self.project = project.clone();
+        self.message = None;
+        self.local_error = None;
+        self.local = Snapshot::default();
+        self.import_sizes = None;
+        for row in &mut self.rows {
+            row.remote = None;
+            row.error = None;
+            row.transfer = Transfer::Idle;
+            row.expanded = false;
+        }
+        if !self.busy() {
+            self.check(cx);
+        }
         cx.notify();
     }
     fn remote(&self) -> Option<[Backup; 2]> {

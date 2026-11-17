@@ -25,6 +25,7 @@ impl gpui::EventEmitter<ViewProcesses> for SandboxesView {}
 pub struct SandboxesView {
     application: Arc<sandbox_runtime::Runtime>,
     manager: Option<Arc<Manager>>,
+    project: Project,
     error: Option<String>,
     theme: ThemeMode,
     processes: bool,
@@ -98,6 +99,7 @@ impl SandboxesView {
         Self {
             application,
             manager,
+            project: Project::default_project(),
             error,
             theme,
             processes: false,
@@ -128,6 +130,24 @@ impl SandboxesView {
         self.theme = theme;
         self.process_picker
             .update(cx, |picker, cx| picker.set_theme(theme, cx));
+        cx.notify();
+    }
+    /// Switches the view to another project's manager; operations of the previous
+    /// project keep running on their own manager.
+    pub fn set_project(
+        &mut self,
+        project: &Project,
+        manager: Option<Arc<Manager>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.project = project.clone();
+        self.manager = manager;
+        self.error = None;
+        self.confirmation = None;
+        self.copied = false;
+        self.exit_requested = false;
+        self.refresh_lines();
+        self.process_choices(cx);
         cx.notify();
     }
     pub fn show_processes(&mut self, show: bool, cx: &mut Context<Self>) {
@@ -198,9 +218,7 @@ impl SandboxesView {
         self.lines = lines;
     }
     fn run_sandbox(&mut self, replace: bool, cx: &mut Context<Self>) {
-        let result = self
-            .application
-            .run_sandbox(&Project::default_project(), replace);
+        let result = self.application.run_sandbox(&self.project.clone(), replace);
         self.error = result
             .err()
             .map(|e| crate::logging::redact(&format!("{e:#}")));

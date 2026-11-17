@@ -20,7 +20,9 @@ use gpui::{
 
 mod backups_view;
 use icons::{Assets, Icon};
+use sandbox_core::{DEFAULT_PROJECT_ID, Project, normalize_prefix, valid_project_id};
 use settings::{Settings, SettingsModel};
+use text_input::TextInput;
 use theme::{Palette, ThemeMode};
 
 actions!(
@@ -70,6 +72,12 @@ struct Workspace {
     settings: Settings,
     settings_model: gpui::Entity<SettingsModel>,
     settings_window: Option<gpui::WindowHandle<settings_view::SettingsWindow>>,
+    projects: Vec<Project>,
+    selected: String,
+    /// A project whose removal is running; switches are paused until it is gone.
+    deleting: Option<String>,
+    project_form: Option<ProjectForm>,
+    project_confirm: bool,
     backups: gpui::Entity<backups_view::BackupsView>,
     sandbox: gpui::Entity<sandboxes_view::SandboxesView>,
     logs: gpui::Entity<logs_view::LogsView>,
@@ -81,6 +89,14 @@ struct Workspace {
     logs_open: bool,
     logs_width: f32,
     resizing_logs: Option<(gpui::Pixels, f32)>,
+}
+
+struct ProjectForm {
+    /// None creates a new project; Some edits the given one.
+    editing: Option<Project>,
+    name: gpui::Entity<TextInput>,
+    prefix: gpui::Entity<TextInput>,
+    error: Option<String>,
 }
 
 impl Workspace {
@@ -122,6 +138,7 @@ impl Workspace {
         let logs = cx.new(|cx| logs_view::LogsView::new(settings.theme, cx));
         let service = application.backups();
         let manager = application.manager();
+        let projects = application.catalog.projects().unwrap_or_default();
         let backups = cx.new(|cx| backups_view::BackupsView::new(service, settings.theme, cx));
         let sandbox = cx.new(|cx| {
             sandboxes_view::SandboxesView::new(application.clone(), manager, &settings, cx)
@@ -173,6 +190,15 @@ impl Workspace {
                                 .update(cx, |view, cx| view.set_stopping(true, cx));
                             cx.notify();
                         }
+                        // Project removal finishes on a background worker; the manager
+                        // map entry disappearing marks completion.
+                        if let Some(id) = workspace.deleting.clone()
+                            && workspace.application.manager_for(&id).is_none()
+                        {
+                            workspace.deleting = None;
+                            workspace.load_projects();
+                            workspace.select_project(DEFAULT_PROJECT_ID, cx);
+                        }
                     })
                     .is_err()
                 {
@@ -189,6 +215,11 @@ impl Workspace {
             settings,
             settings_model,
             settings_window: None,
+            projects,
+            selected: DEFAULT_PROJECT_ID.into(),
+            deleting: None,
+            project_form: None,
+            project_confirm: false,
             backups,
             sandbox,
             logs,
@@ -281,6 +312,248 @@ impl Workspace {
         tracing::debug!(target:"app::ui",open=self.logs_open,"Log panel toggled");
         cx.notify();
     }
+
+    fn load_projects(&mut self) {
+        match self.application.catalog.projects() {
+            Ok(projects) => self.projects = projects,
+            Err(error) => {
+                tracing::error!(target: "app::ui", %error, "Could not load projects");
+                return;
+            }
+        }
+        if !self
+            .projects
+            .iter()
+            .any(|project| project.id == self.selected)
+        {
+            self.selected = DEFAULT_PROJECT_ID.into();
+        }
+    }
+
+    fn selected_project(&self) -> Option<Project> {
+        self.projects
+            .iter()
+            .find(|project| project.id == self.selected)
+            .cloned()
+    }
+
+    fn sync_project_views(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        let manager = self.application.manager_for(&project.id);
+        self.backups
+            .update(cx, |view, cx| view.set_project(&project, cx));
+        self.sandbox
+            .update(cx, |view, cx| view.set_project(&project, manager, cx));
+    }
+
+    fn select_project(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.deleting.is_some()
+            || self.selected == id
+            || self.backups.read(cx).busy()
+            || !self.projects.iter().any(|project| project.id == id)
+        {
+            return;
+        }
+        self.selected = id.to_string();
+        self.sync_project_views(cx);
+        tracing::debug!(target: "app::ui", project = id, "Project selected");
+        cx.notify();
+    }
+
+    fn open_project_form(
+        &mut self,
+        editing: Option<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.settings.theme;
+        let name = cx.new(|cx| {
+            TextInput::new(
+                editing
+                    .as_ref()
+                    .map(|project| project.name.clone())
+                    .unwrap_or_default(),
+                false,
+                theme,
+                cx,
+            )
+        });
+        let prefix = cx.new(|cx| {
+            TextInput::new(
+                editing
+                    .as_ref()
+                    .map(|project| project.s3_prefix.clone())
+                    .unwrap_or_default(),
+                false,
+                theme,
+                cx,
+            )
+        });
+        self.project_form = Some(ProjectForm {
+            editing,
+            name,
+            prefix,
+            error: None,
+        });
+        self.project_form
+            .as_ref()
+            .unwrap()
+            .name
+            .read(cx)
+            .focus(window);
+        cx.notify();
+    }
+
+    fn close_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_form = None;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn submit_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((editing, name, prefix_input)) = self.project_form.as_ref().map(|form| {
+            (
+                form.editing.clone(),
+                form.name.read(cx).value(),
+                form.prefix.read(cx).value(),
+            )
+        }) else {
+            return;
+        };
+        let mut fail = |message: String, cx: &mut Context<Self>| {
+            if let Some(form) = self.project_form.as_mut() {
+                form.error = Some(message);
+            }
+            cx.notify();
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            fail("Enter a project name.".into(), cx);
+            return;
+        }
+        let prefix = match normalize_prefix(&prefix_input) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                fail(format!("{error:#}"), cx);
+                return;
+            }
+        };
+        match editing {
+            None => {
+                let id = slug_from_name(&name);
+                if !valid_project_id(&id) {
+                    fail("The name must contain latin letters or digits.".into(), cx);
+                } else if id == DEFAULT_PROJECT_ID
+                    || self.projects.iter().any(|project| project.id == id)
+                {
+                    fail("A project with this name already exists.".into(), cx);
+                } else {
+                    let project = Project {
+                        id: id.clone(),
+                        name,
+                        s3_prefix: prefix,
+                    };
+                    match self.application.create_project(&project) {
+                        Ok(_) => {
+                            self.project_form = None;
+                            self.load_projects();
+                            self.selected = id;
+                            self.sync_project_views(cx);
+                            self.focus_handle.focus(window);
+                        }
+                        Err(error) => fail(format!("{error:#}"), cx),
+                    }
+                }
+            }
+            Some(mut project) => {
+                project.name = name;
+                project.s3_prefix = prefix;
+                match self.application.catalog.save_project(&project) {
+                    Ok(()) => {
+                        self.project_form = None;
+                        self.load_projects();
+                        self.sync_project_views(cx);
+                        self.focus_handle.focus(window);
+                    }
+                    Err(error) => fail(format!("{error:#}"), cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn request_delete_project(&mut self, cx: &mut Context<Self>) {
+        if self
+            .selected_project()
+            .as_ref()
+            .is_some_and(|project| project.id != DEFAULT_PROJECT_ID)
+        {
+            self.project_confirm = true;
+            cx.notify();
+        }
+    }
+
+    fn delete_selected_project(&mut self, cx: &mut Context<Self>) {
+        self.project_confirm = false;
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        if let Err(error) = self.application.delete_project(&project) {
+            tracing::error!(target: "app::ui", %error, "Could not start project deletion");
+            return;
+        }
+        self.deleting = Some(project.id.clone());
+        cx.notify();
+    }
+
+    fn project_form_modal(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let form = self.project_form.as_ref().expect("project form");
+        div().absolute().inset_0().bg(gpui::black().opacity(0.3)).occlude().flex().items_center().justify_center()
+            .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    v.close_project_form(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(div().w(px(420.)).max_w_full().p_5().flex().flex_col().gap_3().rounded_md().border_1().border_color(rgb(p.border)).bg(rgb(p.editor_background)).shadow_lg()
+                .child(div().text_lg().child(if form.editing.is_some() { "Rename project" } else { "New project" }))
+                .child(div().text_sm().text_color(rgb(p.text_muted)).child("The name builds a stable project id. The S3 prefix locates this project's backups, for example demo/; leave it empty for ch/ and mysql/."))
+                .child(form.name.clone())
+                .child(form.prefix.clone())
+                .children(form.error.as_ref().map(|error| div().text_sm().text_color(rgb(p.error)).child(error.clone())))
+                .child(div().flex().justify_end().gap_2()
+                    .child(text_button("cancel-project-form", "Cancel", p, cx, |v, window, cx| v.close_project_form(window, cx)))
+                    .child(text_button("save-project-form", if form.editing.is_some() { "Save" } else { "Create" }, p, cx, |v, window, cx| v.submit_project_form(window, cx)))))
+    }
+
+    fn project_delete_modal(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let name = self
+            .selected_project()
+            .map(|project| project.name)
+            .unwrap_or_default();
+        div().absolute().inset_0().bg(gpui::black().opacity(0.3)).occlude().flex().items_center().justify_center()
+            .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    v.project_confirm = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(div().w(px(460.)).max_w_full().p_5().flex().flex_col().gap_3().rounded_md().border_1().border_color(rgb(p.border)).bg(rgb(p.editor_background)).shadow_lg()
+                .child(div().text_lg().child(format!("Delete project {name}?")))
+                .child(div().text_sm().text_color(rgb(p.text_muted)).child("Containers, volumes, the network and the cached backup pair of this project are removed. Other projects are not affected. This cannot be undone."))
+                .child(div().flex().justify_end().gap_2()
+                    .child(text_button("cancel-project-delete", "Cancel", p, cx, |v, _, cx| {
+                        v.project_confirm = false;
+                        cx.notify();
+                    }))
+                    .child(text_button("confirm-project-delete", "Delete project", p, cx, |v, _, cx| {
+                        v.delete_selected_project(cx);
+                    }))))
+    }
+
     fn render_sidebar(&self, palette: Palette, cx: &mut Context<Self>) -> Div {
         let active_section = self.active_section;
 
@@ -347,6 +620,84 @@ impl Workspace {
                             }))
                             .child(section.label())
                     }),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .px_3()
+                    .pt_2()
+                    .text_xs()
+                    .text_color(rgb(palette.text_muted))
+                    .child("Projects"),
+            )
+            .children(self.projects.iter().map(|project| {
+                let selected = project.id == self.selected;
+                let deleting = self.deleting.as_deref() == Some(project.id.as_str());
+                let id = project.id.clone();
+                div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.0))
+                    .px_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(rgb(if selected {
+                        palette.text
+                    } else {
+                        palette.text_muted
+                    }))
+                    .when(deleting, |row| row.opacity(0.5))
+                    .when(selected, |row| row.bg(rgb(palette.element_selected)))
+                    .when(!selected && !deleting, |row| {
+                        row.hover(|row| row.bg(rgb(palette.element_hover)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_project(&id, cx)))
+                    .child(if deleting {
+                        format!("Deleting {}…", project.name)
+                    } else {
+                        project.name.clone()
+                    })
+            }))
+            .child(
+                div()
+                    .id("new-project")
+                    .flex()
+                    .items_center()
+                    .h(px(30.0))
+                    .px_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(rgb(palette.text_muted))
+                    .hover(|row| row.bg(rgb(palette.element_hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_project_form(None, window, cx)
+                    }))
+                    .child("+ New project…"),
+            )
+            .when(
+                self.selected != DEFAULT_PROJECT_ID && self.deleting.is_none(),
+                |sidebar| {
+                    sidebar.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .px_3()
+                            .pt_1()
+                            .child(text_button("rename-project", "Rename", palette, cx, |v, window, cx| {
+                                let project = v.selected_project();
+                                v.open_project_form(project, window, cx);
+                            }))
+                            .child(text_button(
+                                "delete-project",
+                                "Delete…",
+                                palette,
+                                cx,
+                                |v, _, cx| v.request_delete_project(cx),
+                            )),
+                    )
+                },
             )
     }
 }
@@ -619,7 +970,61 @@ impl Render for Workspace {
             .when(self.exit_confirmation, |d| {
                 d.child(self.exit_modal(palette, cx))
             })
+            .when(self.project_form.is_some(), |d| {
+                d.child(self.project_form_modal(palette, cx))
+            })
+            .when(self.project_confirm, |d| {
+                d.child(self.project_delete_modal(palette, cx))
+            })
     }
+}
+
+fn text_button(
+    id: &'static str,
+    label: &str,
+    p: Palette,
+    cx: &Context<Workspace>,
+    action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> gpui::Stateful<Div> {
+    let action = std::rc::Rc::new(action);
+    let keyboard = action.clone();
+    div()
+        .id(id)
+        .tab_index(0)
+        .px_3()
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(p.border))
+        .cursor_pointer()
+        .text_sm()
+        .hover(|button| button.bg(rgb(p.element_hover)))
+        .focus(|button| button.border_color(rgb(p.border_focused)))
+        .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
+        .on_key_down(
+            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    keyboard(view, window, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        )
+        .child(label.to_owned())
+}
+
+/// Builds a stable project id from the display name: lowercase latin, digits and dashes.
+fn slug_from_name(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 pub fn run() {
