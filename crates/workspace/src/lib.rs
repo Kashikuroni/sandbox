@@ -405,7 +405,7 @@ impl Workspace {
     ) {
         let theme = self.settings.theme;
         let name = cx.new(|cx| {
-            TextInput::new(
+            let mut input = TextInput::new(
                 editing
                     .as_ref()
                     .map(|project| project.name.clone())
@@ -413,10 +413,12 @@ impl Workspace {
                 false,
                 theme,
                 cx,
-            )
+            );
+            input.set_placeholder("Project name");
+            input
         });
         let prefix = cx.new(|cx| {
-            TextInput::new(
+            let mut input = TextInput::new(
                 editing
                     .as_ref()
                     .map(|project| project.s3_prefix.clone())
@@ -424,7 +426,9 @@ impl Workspace {
                 false,
                 theme,
                 cx,
-            )
+            );
+            input.set_placeholder("demo/");
+            input
         });
         let folder = editing
             .as_ref()
@@ -586,9 +590,13 @@ impl Workspace {
             }))
             .child(div().w(px(480.)).max_w_full().p_5().flex().flex_col().gap_3().rounded_md().border_1().border_color(rgb(p.border)).bg(rgb(p.editor_background)).shadow_lg()
                 .child(div().text_lg().child(if form.editing.is_some() { "Rename project" } else { "New project" }))
-                .child(div().text_sm().text_color(rgb(p.text_muted)).child("The name builds a stable project id. The S3 prefix locates this project's backups, for example demo/; leave it empty for ch/ and mysql/."))
+                .child(div().text_sm().text_color(rgb(p.text_muted)).child("Name"))
                 .child(form.name.clone())
+                .child(div().text_sm().text_color(rgb(p.text_muted)).child("S3 prefix (optional)"))
                 .child(form.prefix.clone())
+                .child(div().text_sm().text_color(rgb(p.text_muted)).child(
+                    "Backups are looked up at <prefix>ch/ and <prefix>mysql/ in the bucket; an empty prefix uses the root ch/ and mysql/.",
+                ))
                 .when(form.editing.is_none(), |el| {
                     el.child(div().flex().flex_col().gap_2()
                         .child(div().text_sm().text_color(rgb(p.text_muted)).child("Backups location"))
