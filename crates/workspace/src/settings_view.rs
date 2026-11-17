@@ -46,7 +46,7 @@ pub struct SettingsWindow {
     search: Entity<TextInput>,
     storage: [Entity<TextInput>; 5],
     saved_storage: [String; 5],
-    logs: [Entity<TextInput>; 5],
+    logs: [Entity<TextInput>; 4],
     editor: Entity<TextInput>,
     json_mode: bool,
     message: Option<(bool, String)>,
@@ -81,9 +81,7 @@ impl SettingsWindow {
             cx.new(|cx| TextInput::new(saved_storage[index].clone(), index >= 3, theme, cx))
         });
         let values = log_values(&settings);
-        let logs = std::array::from_fn(|index| {
-            cx.new(|cx| TextInput::new(values[index].clone(), false, theme, cx))
-        });
+        let logs = values.map(|value| cx.new(|cx| TextInput::new(value, false, theme, cx)));
         for (index, field) in logs.iter().enumerate() {
             cx.subscribe(field, move |view, _, _: &Edited, cx| {
                 view.schedule_log_save(index, cx)
