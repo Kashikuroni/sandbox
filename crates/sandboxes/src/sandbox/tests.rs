@@ -467,6 +467,7 @@ fn two_projects_restore_into_parallel_isolated_sandboxes() -> Result<()> {
         name: "Demo".into(),
         s3_prefix: "demo/".into(),
         backups_dir: None,
+        storage: None,
     };
     let second = Manager::open(catalog, &demo, operations, crate::docker::nonce()?, memory)?;
     wait(&second)?;

@@ -67,7 +67,7 @@ impl LogSettings {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StorageConfig {
     pub endpoint: String,
     pub bucket: String,
@@ -75,12 +75,30 @@ pub struct StorageConfig {
     pub access_key: String,
     pub secret_key: String,
 }
+impl StorageConfig {
+    /// Full-connection rules shared by the project form and the catalog.
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.access_key.is_empty()
+                && !self.secret_key.is_empty()
+                && !self.bucket.trim().is_empty()
+                && !self.region.trim().is_empty(),
+            "Enter the bucket, region and both keys"
+        );
+        anyhow::ensure!(
+            self.endpoint.starts_with("https://") || self.endpoint.starts_with("http://"),
+            "Storage endpoint must use HTTP(S)"
+        );
+        Ok(())
+    }
+}
 
 pub const DEFAULT_PROJECT_ID: &str = "default";
 
-/// A named backup set with its own S3 prefix and sandbox. The id is stable while the
-/// display name can change. `backups_dir` points the pair's archives at a project
-/// folder instead of the application's backup directory.
+/// A named backup set with its own S3 connection and sandbox. The id is stable while
+/// the display name can change. `backups_dir` points the pair's archives at a project
+/// folder instead of the application's backup directory; `storage` is the project's
+/// own S3 connection — `None` marks an import-only project.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Project {
     pub id: String,
@@ -88,6 +106,8 @@ pub struct Project {
     pub s3_prefix: String,
     #[serde(default)]
     pub backups_dir: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub storage: Option<StorageConfig>,
 }
 
 impl Project {
@@ -97,6 +117,7 @@ impl Project {
             name: "Default".into(),
             s3_prefix: String::new(),
             backups_dir: None,
+            storage: None,
         }
     }
     /// Full S3 key prefix for a source: `demo/` + `ch/` -> `demo/ch/`.

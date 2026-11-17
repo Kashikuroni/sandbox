@@ -6,7 +6,7 @@
 //! database so a fresh profile starts from scratch while the data stays inspectable.
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use sandbox_core::{DEFAULT_PROJECT_ID, Project};
+use sandbox_core::{DEFAULT_PROJECT_ID, Project, StorageConfig};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
@@ -15,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 #[derive(Clone)]
 pub struct Catalog {
@@ -104,7 +104,7 @@ impl Catalog {
                 "CREATE TABLE IF NOT EXISTS installation(id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, password TEXT NOT NULL, root_password TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS storage(id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT NOT NULL, bucket TEXT NOT NULL, region TEXT NOT NULL, access_key TEXT NOT NULL, secret_key TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, json TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '', backups_dir TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '', backups_dir TEXT NOT NULL DEFAULT '', storage TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS backup_pair(project_id TEXT PRIMARY KEY, root TEXT NOT NULL DEFAULT '', manifest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);",
             )?;
@@ -160,6 +160,39 @@ impl Catalog {
                     "ALTER TABLE project ADD COLUMN backups_dir TEXT NOT NULL DEFAULT '';
                     ALTER TABLE backup_pair ADD COLUMN root TEXT NOT NULL DEFAULT '';",
                 )?;
+                tx.pragma_update(None, "user_version", 3)?;
+                tx.commit()?;
+            }
+            let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version == 3 {
+                // v4 moves the S3 connection into each project; existing projects
+                // inherit the previous global configuration. The global storage row
+                // stays on disk but is no longer read by the application.
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute_batch(
+                    "ALTER TABLE project ADD COLUMN storage TEXT NOT NULL DEFAULT '';",
+                )?;
+                let global: Option<StorageConfig> = tx
+                    .query_row(
+                        "SELECT endpoint,bucket,region,access_key,secret_key FROM storage WHERE id=1",
+                        [],
+                        |row| {
+                            Ok(StorageConfig {
+                                endpoint: row.get(0)?,
+                                bucket: row.get(1)?,
+                                region: row.get(2)?,
+                                access_key: row.get(3)?,
+                                secret_key: row.get(4)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                if let Some(config) = global {
+                    tx.execute(
+                        "UPDATE project SET storage=?1",
+                        params![serde_json::to_string(&config)?],
+                    )?;
+                }
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }
@@ -218,18 +251,39 @@ impl Catalog {
     pub fn projects(&self) -> Result<Vec<Project>> {
         let db = self.db()?;
         let mut statement =
-            db.prepare("SELECT id,name,s3_prefix,backups_dir FROM project ORDER BY id")?;
-        let projects = statement
+            db.prepare("SELECT id,name,s3_prefix,backups_dir,storage FROM project ORDER BY id")?;
+        let rows = statement
             .query_map([], |row| {
-                let backups_dir: String = row.get(3)?;
-                Ok(Project {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    s3_prefix: row.get(2)?,
-                    backups_dir: (!backups_dir.is_empty()).then(|| PathBuf::from(backups_dir)),
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
             })?
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let projects = rows
+            .into_iter()
+            .map(
+                |(id, name, s3_prefix, backups_dir, storage)| -> Result<Project> {
+                    Ok(Project {
+                        id,
+                        name,
+                        s3_prefix,
+                        backups_dir: (!backups_dir.is_empty()).then(|| PathBuf::from(backups_dir)),
+                        storage: if storage.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                serde_json::from_str(&storage)
+                                    .context("Invalid project S3 connection")?,
+                            )
+                        },
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
         Ok(projects)
     }
     pub fn save_project(&self, project: &Project) -> Result<()> {
@@ -248,14 +302,21 @@ impl Catalog {
                 .is_none_or(|dir| dir.is_absolute()),
             "The backups directory must be an absolute path"
         );
+        if let Some(storage) = &project.storage {
+            storage.validate()?;
+        }
         let backups_dir = project
             .backups_dir
             .as_ref()
             .map(|dir| dir.display().to_string())
             .unwrap_or_default();
+        let storage = match &project.storage {
+            Some(storage) => serde_json::to_string(storage)?,
+            None => String::new(),
+        };
         self.db()?.execute(
-            "INSERT INTO project(id,name,s3_prefix,backups_dir) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,s3_prefix=excluded.s3_prefix,backups_dir=excluded.backups_dir",
-            params![project.id, project.name.trim(), project.s3_prefix, backups_dir],
+            "INSERT INTO project(id,name,s3_prefix,backups_dir,storage) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET name=excluded.name,s3_prefix=excluded.s3_prefix,backups_dir=excluded.backups_dir,storage=excluded.storage",
+            params![project.id, project.name.trim(), project.s3_prefix, backups_dir, storage],
         )?;
         Ok(())
     }
@@ -369,6 +430,7 @@ mod tests {
             name: "Demo".into(),
             s3_prefix: "demo/".into(),
             backups_dir: Some(PathBuf::from("/tmp/demo-backups")),
+            storage: None,
         })?;
         let projects = catalog.projects()?;
         assert_eq!(projects.len(), 1);
@@ -390,6 +452,7 @@ mod tests {
             name: "Renamed".into(),
             s3_prefix: "demo/".into(),
             backups_dir: Some(PathBuf::from("/tmp/demo-backups")),
+            storage: None,
         })?;
         assert_eq!(catalog.projects()?[0].name, "Renamed");
         assert!(catalog.delete_project("demo").is_ok());
@@ -485,6 +548,7 @@ mod tests {
                 name: "Demo".into(),
                 s3_prefix: "demo/".into(),
                 backups_dir: None,
+                storage: None,
             }]
         );
         assert_eq!(
@@ -513,6 +577,79 @@ mod tests {
     }
 
     #[test]
+    fn v3_database_copies_the_global_connection_into_projects() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("sandbox-catalog-v3-{}", crate::docker::nonce()?));
+        fs::create_dir_all(&root)?;
+        let path = root.join("application.sqlite3");
+        {
+            let db = Connection::open(&path)?;
+            let owner = crate::docker::nonce()?;
+            let password = crate::docker::nonce()?;
+            let root_password = crate::docker::nonce()?;
+            db.execute_batch(&format!(
+                "CREATE TABLE installation(id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, password TEXT NOT NULL, root_password TEXT NOT NULL);
+                CREATE TABLE storage(id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT NOT NULL, bucket TEXT NOT NULL, region TEXT NOT NULL, access_key TEXT NOT NULL, secret_key TEXT NOT NULL);
+                CREATE TABLE settings(key TEXT PRIMARY KEY, json TEXT NOT NULL);
+                CREATE TABLE project(id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_prefix TEXT NOT NULL DEFAULT '', backups_dir TEXT NOT NULL DEFAULT '');
+                CREATE TABLE backup_pair(project_id TEXT PRIMARY KEY, root TEXT NOT NULL DEFAULT '', manifest TEXT NOT NULL);
+                CREATE TABLE project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+                INSERT INTO installation VALUES(1,'{owner}','{password}','{root_password}');
+                INSERT INTO storage VALUES(1,'https://s3.example','bucket','region','key','secret');
+                INSERT INTO project VALUES('alpha','Alpha','alpha/','');
+                INSERT INTO project VALUES('beta','Beta','','');
+                PRAGMA user_version=3;",
+            ))?;
+        }
+        let catalog = Catalog::open(path.clone())?;
+        let expected = StorageConfig {
+            endpoint: "https://s3.example".into(),
+            bucket: "bucket".into(),
+            region: "region".into(),
+            access_key: "key".into(),
+            secret_key: "secret".into(),
+        };
+        let projects = catalog.projects()?;
+        assert_eq!(projects.len(), 2);
+        assert!(
+            projects
+                .iter()
+                .all(|project| project.storage == Some(expected.clone()))
+        );
+        // New import-only projects round-trip a missing connection.
+        catalog.save_project(&Project {
+            id: "gamma".into(),
+            name: "Gamma".into(),
+            s3_prefix: String::new(),
+            backups_dir: None,
+            storage: None,
+        })?;
+        assert_eq!(catalog.projects()?[2].storage, None);
+        // An invalid connection is rejected on save.
+        assert!(
+            catalog
+                .save_project(&Project {
+                    id: "delta".into(),
+                    name: "Delta".into(),
+                    s3_prefix: String::new(),
+                    backups_dir: None,
+                    storage: Some(StorageConfig {
+                        endpoint: "ftp://nope".into(),
+                        ..expected.clone()
+                    }),
+                })
+                .is_err()
+        );
+        assert_eq!(
+            Connection::open(&path)?
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            VERSION
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn v1_database_migrates_into_the_default_project() -> Result<()> {
         let root =
             std::env::temp_dir().join(format!("sandbox-catalog-v1-{}", crate::docker::nonce()?));
@@ -536,7 +673,21 @@ mod tests {
             ))?;
         }
         let catalog = Catalog::open(path.clone())?;
-        assert_eq!(catalog.projects()?, vec![Project::default_project()]);
+        // The full v1 → v4 chain folds the data into the default project and, since
+        // v4, inherits its S3 connection from the global row.
+        assert_eq!(
+            catalog.projects()?,
+            vec![Project {
+                storage: Some(StorageConfig {
+                    endpoint: "https://s3.example".into(),
+                    bucket: "bucket".into(),
+                    region: "region".into(),
+                    access_key: "key".into(),
+                    secret_key: "secret".into(),
+                }),
+                ..Project::default_project()
+            }]
+        );
         let state: serde_json::Value = catalog.project_state(DEFAULT_PROJECT_ID)?;
         assert_eq!(state["active"]["id"], "x");
         assert_eq!(

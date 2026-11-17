@@ -524,6 +524,7 @@ impl Workspace {
                         name,
                         s3_prefix: prefix,
                         backups_dir: folder,
+                        storage: None,
                     };
                     match self.application.create_project(&project) {
                         Ok(_) => {
