@@ -96,6 +96,8 @@ struct ProjectForm {
     editing: Option<Project>,
     name: gpui::Entity<TextInput>,
     prefix: gpui::Entity<TextInput>,
+    /// Backups location: a chosen project folder, or None for the application folder.
+    folder: Option<std::path::PathBuf>,
     error: Option<String>,
 }
 
@@ -424,10 +426,14 @@ impl Workspace {
                 cx,
             )
         });
+        let folder = editing
+            .as_ref()
+            .and_then(|project| project.backups_dir.clone());
         self.project_form = Some(ProjectForm {
             editing,
             name,
             prefix,
+            folder,
             error: None,
         });
         self.project_form
@@ -439,6 +445,33 @@ impl Workspace {
         cx.notify();
     }
 
+    fn choose_project_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose the folder where backups will be stored".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let mut path = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => return, // The dialog was cancelled.
+            };
+            if path.len() != 1 {
+                return;
+            }
+            let path = path.pop().unwrap();
+            let _ = view.update(cx, |view, cx| {
+                if let Some(form) = view.project_form.as_mut() {
+                    form.folder = Some(path);
+                    form.error = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn close_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.project_form = None;
         self.focus_handle.focus(window);
@@ -446,11 +479,12 @@ impl Workspace {
     }
 
     fn submit_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((editing, name, prefix_input)) = self.project_form.as_ref().map(|form| {
+        let Some((editing, name, prefix_input, folder)) = self.project_form.as_ref().map(|form| {
             (
                 form.editing.clone(),
                 form.name.read(cx).value(),
                 form.prefix.read(cx).value(),
+                form.folder.clone(),
             )
         }) else {
             return;
@@ -485,7 +519,7 @@ impl Workspace {
                         id: id.clone(),
                         name,
                         s3_prefix: prefix,
-                        backups_dir: None,
+                        backups_dir: folder,
                     };
                     match self.application.create_project(&project) {
                         Ok(_) => {
@@ -538,6 +572,11 @@ impl Workspace {
 
     fn project_form_modal(&self, p: Palette, cx: &Context<Self>) -> Div {
         let form = self.project_form.as_ref().expect("project form");
+        let folder_nonempty = form.folder.as_ref().is_some_and(|dir| {
+            std::fs::read_dir(dir)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+        });
         div().absolute().inset_0().bg(gpui::black().opacity(0.3)).occlude().flex().items_center().justify_center()
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
@@ -545,11 +584,37 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .child(div().w(px(420.)).max_w_full().p_5().flex().flex_col().gap_3().rounded_md().border_1().border_color(rgb(p.border)).bg(rgb(p.editor_background)).shadow_lg()
+            .child(div().w(px(480.)).max_w_full().p_5().flex().flex_col().gap_3().rounded_md().border_1().border_color(rgb(p.border)).bg(rgb(p.editor_background)).shadow_lg()
                 .child(div().text_lg().child(if form.editing.is_some() { "Rename project" } else { "New project" }))
                 .child(div().text_sm().text_color(rgb(p.text_muted)).child("The name builds a stable project id. The S3 prefix locates this project's backups, for example demo/; leave it empty for ch/ and mysql/."))
                 .child(form.name.clone())
                 .child(form.prefix.clone())
+                .when(form.editing.is_none(), |el| {
+                    el.child(div().flex().flex_col().gap_2()
+                        .child(div().text_sm().text_color(rgb(p.text_muted)).child("Backups location"))
+                        .child(div().flex().flex_wrap().gap_2()
+                            .child(text_button("location-application", "Application folder", p, cx, |v, _, cx| {
+                                if let Some(form) = v.project_form.as_mut() {
+                                    form.folder = None;
+                                }
+                                cx.notify();
+                            }).when(form.folder.is_none(), |el| el.bg(rgb(p.element_selected))))
+                            .child(text_button("location-project-folder", "Project folder", p, cx, |v, _, cx| {
+                                v.choose_project_folder(cx);
+                            }).when(form.folder.is_some(), |el| el.bg(rgb(p.element_selected)))))
+                        .when(form.folder.is_some(), |el| el
+                            .child(div().text_sm().text_color(rgb(p.text_muted)).child(
+                                form.folder.clone().map(|dir| dir.display().to_string()).unwrap_or_default(),
+                            ))
+                            .child(text_button("choose-project-folder", "Choose another folder…", p, cx, |v, _, cx| {
+                                v.choose_project_folder(cx);
+                            })))
+                        .when(folder_nonempty, |el| el.child(
+                            div().text_sm().text_color(rgb(p.text_muted)).child(
+                                "The selected folder is not empty. We recommend a dedicated folder for backups.",
+                            ),
+                        )))
+                })
                 .children(form.error.as_ref().map(|error| div().text_sm().text_color(rgb(p.error)).child(error.clone())))
                 .child(div().flex().justify_end().gap_2()
                     .child(text_button("cancel-project-form", "Cancel", p, cx, |v, window, cx| v.close_project_form(window, cx)))
