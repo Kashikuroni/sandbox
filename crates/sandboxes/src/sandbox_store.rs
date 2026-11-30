@@ -86,13 +86,7 @@ impl Store {
         })
     }
     pub fn cache(&self) -> Result<crate::backup_cache::Cache> {
-        match &self.backups_dir {
-            Some(directory) => Ok(crate::backup_cache::Cache::for_root(
-                self.database.clone(),
-                directory.clone(),
-            )),
-            None => crate::backup_cache::Cache::for_database(self.database.clone()),
-        }
+        crate::backup_cache::Cache::for_folder(self.database.clone(), self.backups_dir.as_deref())
     }
     pub fn load(&self) -> Result<Saved> {
         let saved: Saved = self.catalog.project_state(&self.project)?;

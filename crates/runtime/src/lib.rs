@@ -80,6 +80,15 @@ impl Runtime {
                     &storage.secret_key,
                 );
             }
+            // Earlier versions kept a project's archives in its folder itself.
+            // Nothing may look for them until they are where the app expects.
+            sandbox_backups::backup_cache::migrate_project_folder(&catalog.database, &project)
+                .with_context(|| {
+                    format!(
+                        "Could not move the backups of project {} into its backups folder",
+                        project.name
+                    )
+                })?;
             let manager = Manager::open(
                 catalog.clone(),
                 &project,
@@ -167,15 +176,10 @@ impl Runtime {
         );
         let runtime = self.clone();
         let id = project.id.clone();
-        let cache = match &project.backups_dir {
-            Some(directory) => sandbox_backups::backup_cache::Cache::for_root(
-                self.catalog.database.clone(),
-                directory.clone(),
-            ),
-            None => {
-                sandbox_backups::backup_cache::Cache::for_database(self.catalog.database.clone())?
-            }
-        };
+        let cache = sandbox_backups::backup_cache::Cache::for_project(
+            self.catalog.database.clone(),
+            project,
+        )?;
         let cancel = Arc::new(AtomicBool::new(false));
         self.operations
             .spawn_blocking("Delete project", cancel, move |job| {
@@ -314,6 +318,97 @@ mod tests {
         app.shutdown_blocking()?;
         assert!(app.operations.spawn("late", |_| async { Ok(()) }).is_err());
         drop(app);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A project folder laid out as earlier versions left it: the published pair
+    /// and a lock file in its root, with the manifest pointing there.
+    fn earlier_project(catalog: &Catalog, root: &std::path::Path) -> Result<Project> {
+        let folder = root.join("project");
+        let generation = folder.join("pair-7-7-7");
+        fs::create_dir_all(&generation)?;
+        for name in sandbox_backups::backup_cache::FILES {
+            fs::write(generation.join(name), "archive")?;
+        }
+        let record = r#"{"key":"ch/old","size":7,"modified":"2026-01-01T00:00:00Z","etag":null,"sha256":"digest"}"#;
+        let manifest = format!(
+            r#"{{"generation":"pair-7-7-7","origin":null,"records":[{record},{record}]}}"#
+        );
+        catalog.save_backup_manifest("legacy", &manifest)?;
+        let project = Project {
+            id: "legacy".into(),
+            name: "Legacy".into(),
+            backups_dir: Some(folder.clone()),
+            ..Project::default_project()
+        };
+        catalog.save_project(&project)?;
+        fs::write(folder.join(".update.lock"), "")?;
+        Ok(project)
+    }
+    #[test]
+    fn startup_moves_a_project_folders_backups_before_anything_reads_them() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("sandbox-runtime-{}", docker::nonce()?));
+        let executor = tokio::runtime::Runtime::new()?;
+        let catalog = Catalog::open(root.join("application.sqlite3"))?;
+        let project = earlier_project(&catalog, &root)?;
+        let app = Runtime::at(
+            root.join("application.sqlite3"),
+            executor.handle().clone(),
+            &Settings::default(),
+            false,
+        )?;
+        let cache = app
+            .manager_for(&project.id)
+            .context("The project opened")?
+            .store
+            .cache()?;
+        let folder = project.backups_dir.context("The project has a folder")?;
+        assert_eq!(
+            cache.directory("pair-7-7-7")?,
+            folder.join("backups").join("pair-7-7-7")
+        );
+        assert_eq!(
+            cache.load(&project.id)?.valid,
+            [true; 2],
+            "The pair is found where the app looks for it now"
+        );
+        assert!(!folder.join(".update.lock").exists());
+        app.shutdown_blocking()?;
+        drop(app);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn startup_reports_a_project_whose_backups_cannot_be_moved() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("sandbox-runtime-{}", docker::nonce()?));
+        let executor = tokio::runtime::Runtime::new()?;
+        let catalog = Catalog::open(root.join("application.sqlite3"))?;
+        let project = earlier_project(&catalog, &root)?;
+        let folder = project.backups_dir.context("The project has a folder")?;
+        fs::write(folder.join("backups"), "not a folder")?;
+        let error = Runtime::at(
+            root.join("application.sqlite3"),
+            executor.handle().clone(),
+            &Settings::default(),
+            false,
+        )
+        .err()
+        .context("A published pair is never left behind")?;
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Could not move the backups of project Legacy"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Could not create the backups folder"),
+            "{message}"
+        );
+        assert!(
+            folder.join("pair-7-7-7").join("clickhouse.tar.zst").is_file(),
+            "The pair stays where it is"
+        );
+        drop(executor);
         fs::remove_dir_all(root)?;
         Ok(())
     }

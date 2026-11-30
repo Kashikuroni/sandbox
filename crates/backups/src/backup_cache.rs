@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use sandbox_core::Project;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -136,6 +137,19 @@ impl Cache {
     pub fn for_root(database: PathBuf, root: PathBuf) -> Self {
         Self { root, database }
     }
+    /// The cache of a project: a project with a folder keeps its archives in
+    /// that folder's `backups` subfolder, next to the user's own backups.
+    pub fn for_project(database: PathBuf, project: &Project) -> Result<Self> {
+        Self::for_folder(database, project.backups_dir.as_deref())
+    }
+    /// The cache of a project folder; `None` selects the application's backup
+    /// directory.
+    pub fn for_folder(database: PathBuf, folder: Option<&Path>) -> Result<Self> {
+        match folder {
+            Some(folder) => Ok(Self::for_root(database, folder.join("backups"))),
+            None => Self::for_database(database),
+        }
+    }
     /// The manifest row's root key: the application's own directory keeps the
     /// historical empty string; project folders record their path.
     fn root_key(&self) -> String {
@@ -156,12 +170,7 @@ impl Cache {
         self.named_lock(".lock", false)
     }
     fn named_lock(&self, name: &str, shared: bool) -> Result<File> {
-        fs::create_dir_all(&self.root)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))?;
-        }
+        private_directory(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -196,6 +205,26 @@ impl Cache {
             );
         }
         Ok(pair)
+    }
+    /// The manifest row with the root key it was stored under. A manifest that
+    /// cannot be read counts as no pair, so nothing is moved on uncertain state.
+    fn recorded(&self, project: &str) -> Result<(String, Option<Pair>)> {
+        let row: Option<(String, String)> = self
+            .connection()?
+            .query_row(
+                "SELECT root,manifest FROM backup_pair WHERE project_id=?1",
+                [project],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map_or((String::new(), None), |(root, manifest)| {
+            (
+                root,
+                serde_json::from_str::<Pair>(&manifest)
+                    .ok()
+                    .filter(|pair| owned_name(&pair.generation, "pair-")),
+            )
+        }))
     }
     fn store_pair(&self, project: &str, pair: &Pair) -> Result<()> {
         self.connection()?.execute("INSERT INTO backup_pair(project_id,root,manifest) VALUES(?1,?2,?3) ON CONFLICT(project_id) DO UPDATE SET root=excluded.root,manifest=excluded.manifest", params![project, self.root_key(), serde_json::to_string(pair)?])?;
@@ -378,6 +407,160 @@ pub struct BackupLease {
     _lock: File,
     pub pair: Pair,
     pub directory: PathBuf,
+}
+
+/// Brings a project folder to the current layout. Earlier versions used the
+/// folder itself as the cache root, so the published pair, the lock files and
+/// interrupted downloads lay next to the user's own files, and the folder was
+/// made private. This moves the published pair into the folder's `backups`
+/// subfolder, repoints its manifest and removes the app's leftover files. The
+/// user's own files are never touched, a folder without such traces is left
+/// alone, and repeating the move is harmless.
+pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> {
+    let Some(folder) = &project.backups_dir else {
+        return Ok(());
+    };
+    // A folder that cannot be read has nothing to move.
+    let Some(left) = leftover_files(folder) else {
+        return Ok(());
+    };
+    let cache = Cache::for_project(database.to_path_buf(), project)?;
+    let earlier = Cache::for_root(database.to_path_buf(), folder.clone());
+    let (recorded, pair) = cache.recorded(&project.id)?;
+    let previous = pair
+        .as_ref()
+        .map(|pair| folder.join(&pair.generation))
+        .filter(|path| path.is_dir());
+    let used_as_root = recorded == earlier.root_key()
+        || previous.is_some()
+        || left.update_lock
+        || !left.pending.is_empty();
+    if !used_as_root {
+        return Ok(());
+    }
+    let mode = directory_mode(folder);
+    {
+        // The locks of the earlier root stop every other holder of these files.
+        let _update = earlier.named_lock(".update.lock", false)?;
+        let _lock = earlier.named_lock(".lock", false)?;
+        if let Some(pair) = &pair {
+            let current = cache.root.join(&pair.generation);
+            let exists = |path: &Path| {
+                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+            };
+            let relocated = if let Some(previous) = previous.as_ref().filter(|_| !exists(&current))
+            {
+                private_directory(&cache.root).with_context(|| {
+                    format!(
+                        "Could not create the backups folder {}",
+                        cache.root.display()
+                    )
+                })?;
+                fs::rename(previous, &current).with_context(|| {
+                    format!(
+                        "Could not move the backup set {} into the backups folder",
+                        pair.generation
+                    )
+                })?;
+                sync_directory(&cache.root)?;
+                true
+            } else {
+                // Moved by an interrupted run; the manifest still has to follow.
+                previous.is_none() && exists(&current)
+            };
+            if relocated {
+                cache.store_pair(&project.id, pair)?;
+            }
+        }
+        for path in &left.pending {
+            if let Err(error) = fs::remove_dir_all(path) {
+                tracing::warn!(target:"app::storage",%error,path=%path.display(),"Could not remove an interrupted backup download from the project folder");
+            }
+        }
+    }
+    for path in &left.locks {
+        if let Err(error) = fs::remove_file(path) {
+            tracing::warn!(target:"app::storage",%error,path=%path.display(),"Could not remove a lock file from the project folder");
+        }
+    }
+    restore_mode(folder, mode);
+    Ok(())
+}
+
+/// Files that only this app creates and that only earlier versions kept in a
+/// project folder's root. `None` when the folder cannot be read.
+struct Leftovers {
+    update_lock: bool,
+    locks: Vec<PathBuf>,
+    pending: Vec<PathBuf>,
+}
+fn leftover_files(folder: &Path) -> Option<Leftovers> {
+    let mut left = Leftovers {
+        update_lock: false,
+        locks: Vec::new(),
+        pending: Vec::new(),
+    };
+    for entry in fs::read_dir(folder).ok()?.flatten() {
+        // An entry that cannot be described is skipped; the pair itself is
+        // looked for by name, whatever this scan finds.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let path = entry.path();
+        if kind.is_dir() && owned_name(&name.to_string_lossy(), ".pending-") {
+            left.pending.push(path);
+        } else if kind.is_file() && matches!(name.to_str(), Some(".lock" | ".update.lock")) {
+            left.update_lock |= name == ".update.lock";
+            left.locks.push(path);
+        }
+    }
+    Some(left)
+}
+
+/// Creates the cache root as a directory only the user can read: the archives
+/// are database dumps.
+fn private_directory(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+/// A directory's permission bits, where the platform has them.
+fn directory_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+/// Gives a project folder back its own mode after the earlier root's locks were
+/// taken, which makes it private. A folder kept private for that reason alone
+/// gets the mode of a folder the app creates for a project.
+fn restore_mode(path: &Path, mode: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if mode == 0o700 { 0o755 } else { mode };
+        if directory_mode(path) != Some(mode)
+            && let Err(error) =
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        {
+            tracing::warn!(target:"app::storage",%error,path=%path.display(),"Could not restore the project folder's permissions");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 fn owned_name(name: &str, prefix: &str) -> bool {
@@ -1683,6 +1866,242 @@ mod tests {
             }
         }
         fs::remove_dir_all(cache.database.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> Result<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+    }
+    fn set_mode(path: &Path, mode: u32) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = (path, mode);
+        Ok(())
+    }
+    /// A project folder laid out as earlier versions left it: the published
+    /// pair, its lock files and an interrupted download in the root, a private
+    /// mode, and the user's own files beside and inside `backups`. Returns the
+    /// application directory and the folder.
+    fn earlier_layout(label: &str) -> Result<(PathBuf, PathBuf)> {
+        let base = std::env::temp_dir().join(format!(
+            "sandbox-earlier-{label}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let folder = base.join("project");
+        install(
+            &Cache::for_root(base.join("application.sqlite3"), folder.clone()),
+            DEFAULT,
+            &StorageConfig::default(),
+        )?;
+        let nested = folder.join(".pending-1-2-3/nested");
+        fs::create_dir_all(&nested)?;
+        fs::write(nested.join(FILES[0]), "incomplete")?;
+        fs::write(folder.join("README.md"), "the user's own file")?;
+        fs::create_dir_all(folder.join("backups/unpacked"))?;
+        fs::write(
+            folder.join("backups/mysql_2026-11-11.xbstream.zst"),
+            "the user's own backup",
+        )?;
+        set_mode(&folder, 0o700)?;
+        Ok((base, folder))
+    }
+    /// The root key and generation a manifest names.
+    fn located(cache: &Cache) -> Result<(String, String)> {
+        let (root, pair) = cache.recorded(DEFAULT)?;
+        Ok((
+            root,
+            pair.context("The manifest names a pair")?.generation,
+        ))
+    }
+    fn folder_project(folder: &Path) -> Project {
+        Project {
+            name: "Demo".into(),
+            backups_dir: Some(folder.to_path_buf()),
+            ..Project::default_project()
+        }
+    }
+    #[test]
+    fn a_project_with_a_folder_keeps_backups_in_the_folders_backups_subfolder() -> Result<()> {
+        let cache = cache("project-folder");
+        let folder = cache.database.parent().unwrap().join("project");
+        assert_eq!(
+            Cache::for_project(cache.database.clone(), &folder_project(&folder))?.root,
+            folder.join("backups")
+        );
+        assert_eq!(
+            Cache::for_folder(cache.database.clone(), Some(&folder))?.root,
+            folder.join("backups")
+        );
+        assert_eq!(
+            Cache::for_folder(cache.database.clone(), None)?.root,
+            cache.root
+        );
+        assert_eq!(
+            Cache::for_project(cache.database.clone(), &Project::default_project())?.root,
+            cache.root
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_earlier_used_as_the_cache_root_moves_its_backups_into_the_subfolder() -> Result<()> {
+        let (base, folder) = earlier_layout("move")?;
+        let database = base.join("application.sqlite3");
+        let project = folder_project(&folder);
+        let generation = Cache::for_root(database.clone(), folder.clone())
+            .read_pair(DEFAULT)?
+            .unwrap()
+            .generation;
+        migrate_project_folder(&database, &project)?;
+        let cache = Cache::for_project(database.clone(), &project)?;
+        assert_eq!(
+            located(&cache)?,
+            (cache.root_key(), generation.clone()),
+            "The manifest names the subfolder"
+        );
+        assert_eq!(
+            mode(&cache.root)?,
+            0o700,
+            "The subfolder is private as soon as the app puts archives in it"
+        );
+        assert_eq!(cache.load(DEFAULT)?.valid, [true; 2]);
+        assert!(
+            !folder.join(&generation).exists(),
+            "The pair left the folder's root"
+        );
+        assert!(
+            folder
+                .join("backups")
+                .join(&generation)
+                .join(FILES[1])
+                .is_file()
+        );
+        assert!(
+            !folder.join(".pending-1-2-3").exists(),
+            "The interrupted download is removed"
+        );
+        assert!(
+            !folder.join(".lock").exists() && !folder.join(".update.lock").exists(),
+            "The lock files are removed"
+        );
+        // The user's own files stay, in both places.
+        assert!(folder.join("README.md").is_file());
+        assert!(folder.join("backups/unpacked").is_dir());
+        assert!(
+            folder
+                .join("backups/mysql_2026-11-11.xbstream.zst")
+                .is_file()
+        );
+        assert_eq!(mode(&folder)?, 0o755);
+        // Repeating the move changes nothing.
+        migrate_project_folder(&database, &project)?;
+        assert_eq!(located(&cache)?, (cache.root_key(), generation.clone()));
+        assert_eq!(mode(&folder)?, 0o755);
+        assert_eq!(cache.load(DEFAULT)?.valid, [true; 2]);
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+    #[test]
+    fn a_move_interrupted_before_the_manifest_followed_is_completed_next_time() -> Result<()> {
+        let (base, folder) = earlier_layout("interrupted")?;
+        let database = base.join("application.sqlite3");
+        let project = folder_project(&folder);
+        let cache = Cache::for_project(database.clone(), &project)?;
+        let generation = Cache::for_root(database.clone(), folder.clone())
+            .read_pair(DEFAULT)?
+            .unwrap()
+            .generation;
+        // The files were renamed; the app stopped before the manifest followed.
+        fs::rename(folder.join(&generation), cache.root.join(&generation))?;
+        migrate_project_folder(&database, &project)?;
+        assert_eq!(located(&cache)?.0, cache.root_key());
+        assert_eq!(cache.load(DEFAULT)?.valid, [true; 2]);
+        assert!(!folder.join(".pending-1-2-3").exists());
+        assert!(!folder.join(".update.lock").exists());
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_traces_of_the_earlier_layout_is_left_alone() -> Result<()> {
+        let cache = cache("untouched");
+        let base = cache.database.parent().unwrap();
+        // Another tool's lock file alone is no reason to touch a folder.
+        let foreign = base.join("foreign");
+        fs::create_dir_all(&foreign)?;
+        set_mode(&foreign, 0o700)?;
+        fs::write(foreign.join(".lock"), "")?;
+        migrate_project_folder(&cache.database, &folder_project(&foreign))?;
+        assert!(foreign.join(".lock").is_file());
+        assert!(!foreign.join(".update.lock").exists());
+        assert!(!foreign.join("backups").exists());
+        assert_eq!(mode(&foreign)?, 0o700);
+        // A project created with the current layout keeps its folder as it is.
+        let current = base.join("current");
+        let project = folder_project(&current);
+        let cache = Cache::for_project(cache.database.clone(), &project)?;
+        install(&cache, DEFAULT, &StorageConfig::default())?;
+        set_mode(&current, 0o700)?;
+        migrate_project_folder(&cache.database, &project)?;
+        assert!(
+            !current.join(".lock").exists() && !current.join(".update.lock").exists()
+        );
+        assert_eq!(
+            mode(&current)?,
+            0o700,
+            "A folder the app did not make private stays as it is"
+        );
+        assert_eq!(cache.load(DEFAULT)?.valid, [true; 2]);
+        // A project without a folder has nothing to move.
+        migrate_project_folder(&cache.database, &Project::default_project())?;
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_keeps_the_mode_the_user_chose_for_it() -> Result<()> {
+        let (base, folder) = earlier_layout("mode")?;
+        set_mode(&folder, 0o775)?;
+        migrate_project_folder(
+            &base.join("application.sqlite3"),
+            &folder_project(&folder),
+        )?;
+        assert_eq!(mode(&folder)?, 0o775);
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+    #[test]
+    fn a_pair_that_cannot_be_moved_stays_where_the_manifest_points() -> Result<()> {
+        let (base, folder) = earlier_layout("blocked")?;
+        let database = base.join("application.sqlite3");
+        fs::remove_dir_all(folder.join("backups"))?;
+        fs::write(folder.join("backups"), "not a folder")?;
+        let earlier = Cache::for_root(database.clone(), folder.clone());
+        let before = located(&earlier)?;
+        let error = migrate_project_folder(&database, &folder_project(&folder))
+            .expect_err("The backups folder cannot be created");
+        assert!(
+            format!("{error:#}").contains("Could not create the backups folder"),
+            "{error:#}"
+        );
+        assert_eq!(
+            located(&earlier)?,
+            before,
+            "The manifest still names the pair where it lies"
+        );
+        assert_eq!(
+            earlier.load(DEFAULT)?.valid,
+            [true; 2],
+            "The published pair is intact"
+        );
+        fs::remove_dir_all(base)?;
         Ok(())
     }
 }

@@ -50,13 +50,8 @@ impl Service {
             preparation: Mutex::new(()),
         }))
     }
-    /// The project's cache: archives live in its chosen folder, or in the
-    /// application's backup directory when no folder is set.
     pub fn cache_for(&self, project: &Project) -> Result<Cache> {
-        match &project.backups_dir {
-            Some(directory) => Ok(Cache::for_root(self.database.clone(), directory.clone())),
-            None => Cache::for_database(self.database.clone()),
-        }
+        Cache::for_project(self.database.clone(), project)
     }
     fn activity(&self) -> Activity {
         self.activity.fetch_add(1, Ordering::AcqRel);
