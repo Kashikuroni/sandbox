@@ -38,6 +38,59 @@ impl Drop for Updating {
         self.0.update.lock().unwrap().remove(&self.1);
     }
 }
+/// What both archives of a download have done so far. They download in
+/// parallel and each reports its own bytes, so the stage of the pair is read
+/// from these totals: the last event alone would alternate between an archive
+/// that is already verified and one that is still downloading.
+#[derive(Default)]
+struct Advance {
+    received: [AtomicU64; 2],
+    verified: [AtomicU64; 2],
+    /// A set bit per archive whose download has finished.
+    downloaded: AtomicUsize,
+}
+impl Advance {
+    /// Folds one event in and names the stage of the pair with its share of
+    /// the whole work, downloading and verifying both archives. The share never
+    /// moves back, and the work is not done before the pair is published.
+    fn step(&self, event: Progress, sizes: &[u64; 2]) -> (&'static str, Option<f32>) {
+        match event {
+            Progress::Bytes(index, count) => self.received[index].store(count, Ordering::Relaxed),
+            Progress::WaitingForVerification(index) => {
+                self.downloaded.fetch_or(1 << index, Ordering::Relaxed);
+                self.received[index].store(sizes[index], Ordering::Relaxed);
+            }
+            Progress::VerificationBytes(index, count, _) => {
+                self.verified[index].store(count, Ordering::Relaxed);
+            }
+            Progress::Verified(index) => {
+                self.verified[index].store(sizes[index], Ordering::Relaxed)
+            }
+            Progress::Publishing => return ("Publishing verified backups…", None),
+            _ => {}
+        }
+        let done = |bytes: &[AtomicU64; 2]| {
+            bytes
+                .iter()
+                .map(|count| count.load(Ordering::Relaxed))
+                .sum::<u64>()
+        };
+        let total = sizes.iter().sum::<u64>();
+        let fraction = (total > 0).then(|| {
+            ((done(&self.received) + done(&self.verified)) as f64 / (2 * total) as f64).min(0.99)
+                as f32
+        });
+        let downloading = self.downloaded.load(Ordering::Relaxed) != 0b11;
+        (
+            if downloading {
+                "Downloading backups…"
+            } else {
+                "Verifying backups…"
+            },
+            fraction,
+        )
+    }
+}
 
 impl Service {
     pub fn new(catalog: Catalog, operations: Arc<Operations>) -> Result<Arc<Self>> {
@@ -134,38 +187,13 @@ impl Service {
             }
             let (send, receive) = mpsc::channel();
             let notify = progress.clone();
-            let bytes = Arc::new([
-                std::sync::atomic::AtomicU64::new(0),
-                std::sync::atomic::AtomicU64::new(0),
-            ]);
+            let advance = Arc::new(Advance::default());
             let download = self.download(
                 project,
                 remote.clone(),
                 move |event| {
-                    let title = |index| if index == 0 { "ClickHouse" } else { "MySQL" };
-                    match event {
-                        Progress::Started(i) => {
-                            notify(format!("Downloading {} backup…", title(i)), None)
-                        }
-                        Progress::Bytes(i, count) => {
-                            bytes[i].store(count, Ordering::Relaxed);
-                            let done = bytes.iter().map(|n| n.load(Ordering::Relaxed)).sum::<u64>();
-                            let total = totals.iter().sum::<u64>();
-                            notify(
-                                "Downloading backups…".into(),
-                                (total > 0).then(|| (done as f32 / total as f32).min(1.)),
-                            );
-                        }
-                        Progress::Verifying(i) => {
-                            notify(format!("Verifying {} backup…", title(i)), None)
-                        }
-                        Progress::VerificationBytes(i, done, total) => notify(
-                            format!("Verifying {} backup…", title(i)),
-                            (total > 0).then(|| (done as f32 / total as f32).min(0.99)),
-                        ),
-                        Progress::Publishing => notify("Publishing verified backups…".into(), None),
-                        _ => {}
-                    }
+                    let (stage, fraction) = advance.step(event, &totals);
+                    notify(stage.into(), fraction);
                 },
                 move |result| {
                     let _ = send.send(result);
@@ -613,5 +641,74 @@ mod tests {
             "A downloaded pair is not replaced from S3 either: Update does that"
         );
         finished(service, executor, root)
+    }
+
+    #[test]
+    fn the_preparation_stage_follows_both_archives_and_never_moves_back() {
+        let sizes = [6_000, 4_000];
+        let advance = Advance::default();
+        let mut reported = Vec::new();
+        // MySQL (1) finishes first and is verified while ClickHouse (0) downloads.
+        for event in [
+            Progress::Started(0),
+            Progress::Started(1),
+            Progress::Bytes(0, 2_000),
+            Progress::Bytes(1, 4_000),
+            Progress::WaitingForVerification(1),
+            Progress::Verifying(1),
+            Progress::VerificationBytes(1, 1_000, 4_000),
+            Progress::Bytes(0, 4_000),
+            Progress::VerificationBytes(1, 2_000, 4_000),
+            Progress::Bytes(0, 5_000),
+        ] {
+            reported.push(advance.step(event, &sizes));
+        }
+        assert!(
+            reported
+                .iter()
+                .all(|(stage, _)| *stage == "Downloading backups…"),
+            "One archive still downloads: {reported:?}"
+        );
+        assert_eq!(reported[3], ("Downloading backups…", Some(0.3)));
+        for event in [
+            Progress::WaitingForVerification(0),
+            Progress::Verifying(0),
+            Progress::VerificationBytes(1, 4_000, 4_000),
+            Progress::Verified(1),
+            Progress::VerificationBytes(0, 2_000, 6_000),
+            Progress::Verified(0),
+            Progress::WaitingForReaders,
+        ] {
+            reported.push(advance.step(event, &sizes));
+        }
+        assert!(
+            reported[10..]
+                .iter()
+                .all(|(stage, _)| *stage == "Verifying backups…"),
+            "Both archives are downloaded: {reported:?}"
+        );
+        let shares = reported
+            .iter()
+            .filter_map(|(_, share)| *share)
+            .collect::<Vec<_>>();
+        assert!(
+            shares.windows(2).all(|pair| pair[0] <= pair[1]),
+            "The bar never moves back: {shares:?}"
+        );
+        assert_eq!(
+            shares.last(),
+            Some(&0.99),
+            "The work is not done before the pair is published"
+        );
+        assert_eq!(
+            advance.step(Progress::Publishing, &sizes),
+            ("Publishing verified backups…", None)
+        );
+        let stages = reported.iter().map(|(stage, _)| *stage).collect::<Vec<_>>();
+        assert_eq!(
+            stages.windows(2).filter(|pair| pair[0] != pair[1]).count(),
+            1,
+            "The stage of the pair changes once: {stages:?}"
+        );
     }
 }
