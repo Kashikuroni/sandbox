@@ -170,7 +170,9 @@ impl Cache {
         self.named_lock(".lock", false)
     }
     fn named_lock(&self, name: &str, shared: bool) -> Result<File> {
-        private_directory(&self.root)?;
+        // Created when missing, never made private: the root may be a folder its
+        // owner keeps their own archives in. The sets in it are closed instead.
+        fs::create_dir_all(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -392,7 +394,7 @@ impl Cache {
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
         let directory = self.root.join(format!(".pending-{id}"));
-        fs::create_dir(&directory)?;
+        private_set_directory(&directory)?;
         Ok(Pending {
             cache: self.clone(),
             project: project.to_string(),
@@ -415,7 +417,9 @@ pub struct BackupLease {
 /// made private. This moves the published pair into the folder's `backups`
 /// subfolder, repoints its manifest and removes the app's leftover files. The
 /// user's own files are never touched, a folder without such traces is left
-/// alone, and repeating the move is harmless.
+/// alone, and repeating the move is harmless. Whichever way the set reached
+/// the backups folder it is closed to its owner's user, as every set is, while
+/// the folders around it keep the modes their owner gave them.
 pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> {
     let Some(folder) = &project.backups_dir else {
         return Ok(());
@@ -435,8 +439,17 @@ pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> 
         || previous.is_some()
         || left.update_lock
         || !left.pending.is_empty();
+    // A set the app keeps in the folder is its own: earlier versions left it
+    // open and closed the folder instead.
+    let close_set = || -> Result<()> {
+        match &pair {
+            Some(pair) => close_directory(&cache.root.join(&pair.generation))
+                .with_context(|| format!("Could not close the backup set {}", pair.generation)),
+            None => Ok(()),
+        }
+    };
     if !used_as_root {
-        return Ok(());
+        return close_set();
     }
     let mode = directory_mode(folder);
     {
@@ -450,7 +463,7 @@ pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> 
             };
             let relocated = if let Some(previous) = previous.as_ref().filter(|_| !exists(&current))
             {
-                private_directory(&cache.root).with_context(|| {
+                fs::create_dir_all(&cache.root).with_context(|| {
                     format!(
                         "Could not create the backups folder {}",
                         cache.root.display()
@@ -483,6 +496,7 @@ pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> 
             tracing::warn!(target:"app::storage",%error,path=%path.display(),"Could not remove a lock file from the project folder");
         }
     }
+    close_set()?;
     restore_mode(folder, mode);
     Ok(())
 }
@@ -518,15 +532,38 @@ fn leftover_files(folder: &Path) -> Option<Leftovers> {
     Some(left)
 }
 
-/// Creates the cache root as a directory only the user can read: the archives
-/// are database dumps.
-fn private_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
+/// Creates the directory a set is collected in, readable by its owner alone
+/// from its first byte: the archives are database dumps. The folder holding it
+/// is left as its owner keeps it.
+fn private_set_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(Into::into)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+/// Closes a directory of archives that exists already: a set an earlier
+/// version left open inside a folder it made private, or one just moved out
+/// of such a folder. A link is not followed, as it may lead to files the app
+/// does not own; whatever is not a directory is left to the readers of a set.
+fn close_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        if let Ok(metadata) = fs::symlink_metadata(path)
+            && metadata.file_type().is_dir()
+            && metadata.permissions().mode() & 0o777 != 0o700
+        {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 /// A directory's permission bits, where the platform has them.
@@ -544,9 +581,9 @@ fn directory_mode(path: &Path) -> Option<u32> {
         None
     }
 }
-/// Gives a project folder back its own mode after the earlier root's locks were
-/// taken, which makes it private. A folder kept private for that reason alone
-/// gets the mode of a folder the app creates for a project.
+/// Gives a project folder back the mode of a folder the app creates for a
+/// project when an earlier version kept it private, which is also why its pair
+/// lay in the root. Any other mode is its owner's and stays.
 fn restore_mode(path: &Path, mode: Option<u32>) {
     #[cfg(unix)]
     if let Some(mode) = mode {
@@ -1910,6 +1947,7 @@ mod tests {
             "the user's own backup",
         )?;
         set_mode(&folder, 0o700)?;
+        set_mode(&folder.join("backups"), 0o755)?;
         Ok((base, folder))
     }
     /// The root key and generation a manifest names.
@@ -1968,8 +2006,13 @@ mod tests {
         );
         assert_eq!(
             mode(&cache.root)?,
+            0o755,
+            "The subfolder keeps the mode its owner gave it"
+        );
+        assert_eq!(
+            mode(&cache.root.join(&generation))?,
             0o700,
-            "The subfolder is private as soon as the app puts archives in it"
+            "The set is closed as soon as the app moves it in"
         );
         assert_eq!(cache.load(DEFAULT)?.valid, [true; 2]);
         assert!(
@@ -2004,6 +2047,8 @@ mod tests {
         migrate_project_folder(&database, &project)?;
         assert_eq!(located(&cache)?, (cache.root_key(), generation.clone()));
         assert_eq!(mode(&folder)?, 0o755);
+        assert_eq!(mode(&cache.root)?, 0o755);
+        assert_eq!(mode(&cache.root.join(&generation))?, 0o700);
         assert_eq!(cache.load(DEFAULT)?.valid, [true; 2]);
         fs::remove_dir_all(base)?;
         Ok(())
@@ -2075,6 +2120,90 @@ mod tests {
         )?;
         assert_eq!(mode(&folder)?, 0o775);
         fs::remove_dir_all(base)?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_backups_folder_keeps_its_mode_while_the_sets_in_it_are_closed() -> Result<()> {
+        let base = cache("folder-modes");
+        let folder = base.database.parent().unwrap().join("project");
+        let project = folder_project(&folder);
+        let cache = Cache::for_project(base.database.clone(), &project)?;
+        let config = StorageConfig::default();
+        let earlier = install(&cache, DEFAULT, &config)?.pair.unwrap().generation;
+        let set = cache.root.join(&earlier);
+        // An earlier version left its set open and closed the folder instead.
+        set_mode(&set, 0o755)?;
+        set_mode(&folder, 0o750)?;
+        for kept in [0o700, 0o755, 0o775] {
+            set_mode(&cache.root, kept)?;
+            migrate_project_folder(&base.database, &project)?;
+            assert_eq!(
+                mode(&cache.root)?,
+                kept,
+                "The backups folder is its owner's, whatever mode that is"
+            );
+            assert_eq!(mode(&set)?, 0o700, "The set in it is the app's");
+        }
+        assert_eq!(mode(&folder)?, 0o750, "So is the project folder");
+        // Reading a set and bringing in a new one leave the folders alone too.
+        set_mode(&cache.root, 0o775)?;
+        let next = install(&cache, DEFAULT, &config)?.pair.unwrap().generation;
+        cache.load(DEFAULT)?;
+        cache.lease(DEFAULT)?;
+        assert_eq!(mode(&cache.root)?, 0o775);
+        assert_eq!(mode(&cache.root.join(&next))?, 0o700);
+        fs::remove_dir_all(base.database.parent().unwrap())?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_set_is_closed_from_its_first_byte_and_stays_closed_once_published() -> Result<()> {
+        let cache = cache("closed-set");
+        {
+            let pending = cache.begin(DEFAULT)?;
+            assert_eq!(
+                mode(&pending.directory)?,
+                0o700,
+                "An archive is a database dump from its first byte"
+            );
+        }
+        let published = install(&cache, DEFAULT, &StorageConfig::default())?
+            .pair
+            .unwrap()
+            .generation;
+        assert_eq!(mode(&cache.root.join(&published))?, 0o700);
+        fs::remove_dir_all(cache.database.parent().unwrap())?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_only_looks_like_a_set_is_not_followed() -> Result<()> {
+        let base = cache("set-link");
+        let folder = base.database.parent().unwrap().join("project");
+        let project = folder_project(&folder);
+        let cache = Cache::for_project(base.database.clone(), &project)?;
+        install(&cache, DEFAULT, &StorageConfig::default())?;
+        // A manifest may name a link. Where it leads is not the app's to close.
+        let elsewhere = base.database.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(&elsewhere)?;
+        set_mode(&elsewhere, 0o755)?;
+        std::os::unix::fs::symlink(&elsewhere, cache.root.join("pair-1-2-3"))?;
+        let pair = cache.read_pair(DEFAULT)?.unwrap();
+        cache.store_pair(
+            DEFAULT,
+            &Pair {
+                generation: "pair-1-2-3".into(),
+                ..pair
+            },
+        )?;
+        migrate_project_folder(&base.database, &project)?;
+        assert_eq!(
+            mode(&elsewhere)?,
+            0o755,
+            "The folder the link leads to is not the app's"
+        );
+        fs::remove_dir_all(base.database.parent().unwrap())?;
         Ok(())
     }
     #[test]
