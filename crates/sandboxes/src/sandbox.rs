@@ -24,6 +24,7 @@ pub const MYSQL_IMAGE: &str = "percona/percona-server:8.4.11-11@sha256:95d276d7f
 pub const CH_IMAGE: &str = "clickhouse/clickhouse-server:26.8.19.9@sha256:3ddc359dd4c29921f1b926559344c14c7d98f024e1db9d9d02926e182426fba2";
 pub const XB_IMAGE: &str = "percona/percona-xtrabackup:8.4@sha256:3b8032f97ba8e5c184803d0b644a893e80a613a9ca7806eb386aa5fb313778ff";
 mod managed;
+pub mod telemetry;
 const OWNER_LABEL: &str = "ru.mentormarketplace.sandbox.owner";
 const SESSION_LABEL: &str = "ru.mentormarketplace.sandbox.session";
 const INSTANCE_LABEL: &str = "ru.mentormarketplace.sandbox.instance";
@@ -44,6 +45,8 @@ pub struct State {
     pub database_names: [Vec<String>; 2],
     pub database_checked: String,
     pub database_error: Option<String>,
+    pub resources: Option<telemetry::Resources>,
+    pub progress_detail: Option<telemetry::RestoreProgress>,
 }
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -67,6 +70,7 @@ pub struct Manager {
     shutdown: AtomicBool,
     followers: Mutex<Vec<(Arc<AtomicBool>, thread::JoinHandle<()>)>>,
     followed: Mutex<Option<String>>,
+    sampler: Mutex<Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)>>,
     _lock: File,
     operations: Option<Arc<Operations>>,
 }
@@ -113,6 +117,7 @@ impl Manager {
             shutdown: AtomicBool::new(false),
             followers: Mutex::new(vec![]),
             followed: Mutex::new(None),
+            sampler: Mutex::new(None),
             _lock: lock,
             operations: Some(operations),
         });
@@ -163,6 +168,8 @@ impl Manager {
         self.change(|s| {
             s.stage = text.clone();
             s.progress = progress;
+            // A measured stage ends when its stage text does; the next one measures itself.
+            s.progress_detail = None;
         });
         tracing::debug!(target:"app::sandbox",stage=text,"Sandbox progress");
     }
@@ -239,6 +246,7 @@ impl Manager {
             state.error = None;
             state.stage = "Preparing sandbox…".into();
             state.progress = None;
+            state.progress_detail = None;
         }
         self.cancel.store(false, Ordering::Release);
         self.revision.fetch_add(1, Ordering::Release);
@@ -288,6 +296,7 @@ impl Manager {
                     .err()
                     .map(|e| crate::logging::redact(&format!("{e:#}")));
                 s.progress = None;
+                s.progress_detail = None;
                 if s.error.is_none() {
                     s.stage = match action {
                         Action::Stop => "Stopped",
@@ -297,6 +306,12 @@ impl Manager {
                     .into();
                 }
             });
+            // The follower threads own clones only, so the sampler is started where the Arc is.
+            if manager.snapshot().running.iter().any(|running| *running) {
+                manager.watch_resources();
+            } else {
+                manager.stop_sampler();
+            }
             outcome
         };
         if let Some(operations) = &self.operations {
@@ -485,7 +500,7 @@ impl Manager {
         }
         Ok(())
     }
-    fn restore(&self) -> Result<()> {
+    fn restore(self: &Arc<Self>) -> Result<()> {
         self.stage("Checking local backups…");
         let lease = self.store.cache()?.lease(&self.store.project)?;
         self.docker()?.check()?;
@@ -515,6 +530,7 @@ impl Manager {
         saved.pending = Some(instance.clone());
         self.store.save(&saved)?;
         let restored = (|| -> Result<()> {
+            let manager = self.clone();
             self.write_config(&instance, Some(&lease.directory.join(FILES[0])))?;
             self.stage("Creating isolated database volumes…");
             self.compose(
@@ -534,16 +550,30 @@ impl Manager {
                 .context("Could not determine MySQL GID")?;
             self.stage("Extracting MySQL backup…");
             let input = File::open(lease.directory.join(FILES[1]))?;
+            let compressed = input.metadata()?.len();
+            let input = CountedFile {
+                inner: input,
+                read: 0,
+            };
             let reader = zstd::stream::read::Decoder::new(input)?;
             let cancel = &self.cancel;
             self.extracted_bytes.store(0, Ordering::Release);
             let stage = self.extracted_bytes.clone();
+            self.change(|s| {
+                s.progress_detail = Some(telemetry::RestoreProgress {
+                    done: 0,
+                    total: compressed,
+                    files: None,
+                })
+            });
             let read = CountedReader {
                 inner: reader,
                 cancel: self.cancel.clone(),
                 bytes: stage.clone(),
+                compressed,
                 reported: Instant::now(),
                 log: self.logs.clone(),
+                manager: manager.clone(),
             };
             let args = self.helper_args(
                 &instance,
@@ -1172,14 +1202,16 @@ fn compose_definition(
     }
     Ok(document)
 }
-struct CountedReader<R> {
-    inner: R,
+struct CountedReader {
+    inner: zstd::stream::read::Decoder<'static, std::io::BufReader<CountedFile>>,
     cancel: Arc<AtomicBool>,
     bytes: Arc<AtomicU64>,
+    compressed: u64,
     reported: Instant,
     log: Arc<ProcessLog>,
+    manager: Arc<Manager>,
 }
-impl<R: Read> Read for CountedReader<R> {
+impl Read for CountedReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(std::io::Error::other("Cancelled"));
@@ -1192,10 +1224,33 @@ impl<R: Read> Read for CountedReader<R> {
                 format!("Extracted {}", crate::backups::format_size(bytes)),
             );
             self.reported = Instant::now();
+            // The decoder buffers its input, so this trails the archive by at most one buffer.
+            let position = self.inner.get_ref().get_ref().read;
+            let (done, total) = (position.min(self.compressed), self.compressed);
+            self.manager.change(|s| {
+                s.progress_detail = Some(telemetry::RestoreProgress {
+                    done,
+                    total,
+                    files: None,
+                })
+            });
         }
         Ok(n)
     }
 }
 
+/// The compressed archive as the decoder reads it, counted so progress is a true fraction
+/// of the file: the stream the decoder emits is several times larger than the file itself.
+struct CountedFile {
+    inner: File,
+    read: u64,
+}
+impl Read for CountedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
 #[cfg(test)]
 mod tests;

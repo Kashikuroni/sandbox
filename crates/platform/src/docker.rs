@@ -309,6 +309,45 @@ impl Docker {
             Ok(String::from_utf8(stdout)?)
         })
     }
+    /// One `docker stats` sample per named container, as its JSON records.
+    pub fn stats(&self, names: &[String], cancel: &AtomicBool) -> Result<Vec<String>> {
+        let mut args = strings(&["stats", "--no-stream", "--format", "{{json .}}"]);
+        args.extend(names.iter().cloned());
+        Ok(self
+            .capture(&args, &Default::default(), cancel, Duration::from_secs(20))?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+    /// Filesystem usage of the engine, as the `df -Pk` records of `path`.
+    /// Runs a throwaway container, so `image` must already be present locally.
+    pub fn disk_usage(
+        &self,
+        image: &str,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .capture(
+                &strings(&[
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--entrypoint",
+                    "/bin/sh",
+                    image,
+                    "-c",
+                    &format!("df -Pk {path}"),
+                ]),
+                &Default::default(),
+                cancel,
+                Duration::from_secs(20),
+            )?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
     /// Cancellable external log/event stream with a bounded record length.
     pub fn stream_bounded(
         &self,

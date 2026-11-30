@@ -2,7 +2,10 @@ use crate::theme::ThemePalette as _;
 use crate::{
     icons::Icon,
     process_log::Line,
-    sandbox::{Action, Manager},
+    sandbox::{
+        Action, Manager,
+        telemetry::Resources,
+    },
     theme::{Palette, ThemeMode},
 };
 use gpui::{
@@ -20,6 +23,8 @@ enum Confirmation {
     Recreate,
     Delete,
 }
+/// Log lines the Sandboxes page keeps for its overview, independent of the Processes filter.
+const TAIL_LINES: usize = 15;
 pub struct ViewProcesses;
 impl gpui::EventEmitter<ViewProcesses> for SandboxesView {}
 pub struct SandboxesView {
@@ -32,6 +37,7 @@ pub struct SandboxesView {
     revision: u64,
     log_revision: u64,
     lines: Vec<Line>,
+    tail: Vec<Line>,
     list: ListState,
     filter: String,
     process_picker: gpui::Entity<sandbox_ui::select::Select>,
@@ -106,6 +112,7 @@ impl SandboxesView {
             revision: 0,
             log_revision: 0,
             lines: vec![],
+            tail: vec![],
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
             filter: "*".into(),
             process_picker,
@@ -149,8 +156,7 @@ impl SandboxesView {
         self.refresh_lines();
         self.process_choices(cx);
         cx.notify();
-    }
-    pub fn show_processes(&mut self, show: bool, cx: &mut Context<Self>) {
+    }    pub fn show_processes(&mut self, show: bool, cx: &mut Context<Self>) {
         self.processes = show;
         cx.notify();
     }
@@ -192,9 +198,16 @@ impl SandboxesView {
             return;
         };
         self.log_revision = manager.logs.revision.load(Ordering::Acquire);
-        let lines: Vec<_> = manager
-            .logs
-            .snapshot()
+        let lines = manager.logs.snapshot();
+        // The restore overview shows the newest output whatever the Processes filter is.
+        self.tail = lines
+            .iter()
+            .rev()
+            .take(TAIL_LINES)
+            .rev()
+            .cloned()
+            .collect();
+        let lines: Vec<_> = lines
             .into_iter()
             .filter(|line| self.filter == "*" || line.process == self.filter)
             .collect();
@@ -264,6 +277,151 @@ impl SandboxesView {
                         palette,
                     )),
             )
+    }
+    /// What the running operation is doing: its fill bars, the newest output and the load.
+    /// Shown only while something can be observed, so a ready sandbox keeps its page.
+    fn restore_panel(&self, state: &crate::sandbox::State, palette: Palette) -> Div {
+        let bytes = |done: u64, total: u64| {
+            (
+                crate::backups::format_size(done),
+                crate::backups::format_size(total),
+            )
+        };
+        let mut panel = div().flex().flex_col().min_w_0().gap_2();
+        // Download progress arrives as a fraction alone; restore progress carries its sizes.
+        if let Some(fraction) = state.progress {
+            panel = panel.child(sandbox_ui::meter::progress_bar(fraction, palette));
+        }
+        if let Some(detail) = &state.progress_detail
+            && let Some(fraction) = detail.fraction()
+        {
+            let (done, total) = bytes(detail.done, detail.total);
+            panel = panel
+                .child(sandbox_ui::meter::progress_bar(fraction, palette))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(rgb(palette.text_muted))
+                        .child(sandbox_ui::meter::progress_value(
+                            44.,
+                            format!("{:.0}%", fraction * 100.),
+                        ))
+                        .child(sandbox_ui::meter::progress_value(80., done))
+                        .child("/")
+                        .child(sandbox_ui::meter::progress_value(80., total))
+                        .children(detail.files.map(|(read, expected)| {
+                            format!("files {read} of {expected}")
+                        })),
+                );
+        }
+        let tail: &[Line] = &self.tail;
+        if !tail.is_empty() && (state.busy || state.running.iter().any(|running| *running)) {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_b_1()
+                    .border_color(rgb(palette.border)),
+                // Newest at the bottom, like the Processes page.
+            );
+            for (index, line) in tail.iter().enumerate() {
+                panel = panel.child(self.tail_row(index, line, palette));
+            }
+        }
+        if let Some(resources) = &state.resources {
+            panel = panel.child(self.resources_rows(resources, palette));
+        }
+        panel
+    }
+    /// One log line of the tail, without the per-row padding the full Processes list uses.
+    fn tail_row(&self, index: usize, line: &Line, palette: Palette) -> Div {
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .min_w_0()
+            .py_1()
+            .text_xs()
+            .text_color(rgb(palette.text_muted))
+            .child(format!("{} · {}", line.time, line.process))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(SelectableText::new(
+                        gpui::SharedString::from(format!("sandbox-tail-{index}")),
+                        line.text.clone(),
+                        palette,
+                    )),
+            )
+    }
+    /// CPU and memory per database, then the engine disk that holds their volumes.
+    fn resources_rows(&self, resources: &Resources, palette: Palette) -> Div {
+        let size = crate::backups::format_size;
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(palette.border));
+        for (index, title) in ["MySQL", "ClickHouse"].into_iter().enumerate() {
+            let Some(stats) = resources.containers[index] else {
+                continue;
+            };
+            let (memory, limit) = (size(stats.memory), size(stats.limit));
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().w(px(80.)).flex_shrink_0().child(title))
+                    .child(sandbox_ui::meter::progress_value(64., format!("{:.1}%", stats.cpu)))
+                    .child("CPU")
+                    .child(sandbox_ui::meter::progress_value(80., memory))
+                    .child("/")
+                    .child(sandbox_ui::meter::progress_value(64., limit))
+                    .child("memory"),
+            );
+        }
+        if let Some(disk) = resources.disk {
+            let used = size(disk.used);
+            let total = size(disk.total);
+            rows = rows
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().w(px(80.)).flex_shrink_0().child("Docker disk"))
+                        .child(sandbox_ui::meter::progress_value(80., used))
+                        .child("of")
+                        .child(sandbox_ui::meter::progress_value(80., total))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_color(rgb(palette.text_muted))
+                                .child(format!("{} free", size(disk.available))),
+                        ),
+                )
+                .children(disk.fraction().map(|fraction| {
+                    div().flex().items_center().gap_2().child(
+                        div().flex_1().child(sandbox_ui::meter::progress_bar(fraction, palette)),
+                    )
+                }));
+        }
+        rows
     }
     fn sandbox_page(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let state = self
@@ -378,35 +536,7 @@ impl SandboxesView {
                             ))
                     },
                 ));
-        if state.stage.starts_with("Extracting")
-            && let Some(manager) = &self.manager
-        {
-            page = page.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette.text_muted))
-                    .child(format!(
-                        "Expanded: {}",
-                        crate::backups::format_size(
-                            manager.extracted_bytes.load(Ordering::Acquire)
-                        )
-                    )),
-            );
-        }
-        if let Some(fraction) = state.progress {
-            page = page.child(
-                div()
-                    .w_full()
-                    .h(px(2.))
-                    .bg(rgb(palette.element_selected))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(fraction.clamp(0., 1.)))
-                            .bg(rgb(palette.icon_accent)),
-                    ),
-            );
-        }
+        page = page.child(self.restore_panel(&state, palette));
         if let Some(instance) = active {
             for (index, title, version, endpoint) in [
                 (
