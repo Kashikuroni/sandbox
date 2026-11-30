@@ -9,3 +9,6 @@ anyhow.workspace = true
 gpui.workspace = true
 unicode-segmentation.workspace = true
 sandbox_core.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

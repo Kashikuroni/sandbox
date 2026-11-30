@@ -1,6 +1,7 @@
 pub use sandbox_core as core;
 pub mod icons;
 pub mod meter;
+pub mod project_picker;
 pub mod text_input;
 pub mod theme;
 

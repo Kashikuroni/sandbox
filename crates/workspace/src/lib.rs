@@ -5,6 +5,7 @@ pub use sandbox_sandboxes::sandbox;
 pub use sandbox_settings::settings;
 pub use sandbox_telemetry::logging;
 pub use sandbox_telemetry::process_log;
+use sandbox_ui::project_picker::{PickerEvent, ProjectEntry, ProjectPicker};
 use sandbox_ui::selectable_text::SelectableText;
 pub use sandbox_ui::{icons, text_input, theme};
 use std::sync::Arc;
@@ -79,6 +80,11 @@ struct Workspace {
     selected: String,
     /// A project whose removal is running; switches are paused until it is gone.
     deleting: Option<String>,
+    /// The project picker in the titlebar.
+    project_picker: gpui::Entity<ProjectPicker>,
+    /// What the project picker asked for. Its events arrive without the
+    /// window, so `render` carries the request out.
+    picker_request: Option<PickerRequest>,
     project_form: Option<ProjectForm>,
     project_confirm: bool,
     backups: gpui::Entity<backups_view::BackupsView>,
@@ -106,6 +112,17 @@ struct ProjectForm {
     error: Option<String>,
 }
 
+/// What the project picker asked for and the window is needed for.
+#[derive(Clone, Copy)]
+enum PickerRequest {
+    /// The form that creates a project.
+    NewProject,
+    /// The form that renames the selected project.
+    Rename,
+    /// The confirmation of deleting the selected project.
+    Delete,
+}
+
 impl Workspace {
     fn new(window: &mut Window, application: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -127,6 +144,17 @@ impl Workspace {
             .detach();
         let settings_model = cx.new(|_| SettingsModel::load());
         let settings = settings_model.read(cx).value.clone();
+        let project_picker = cx.new(|cx| ProjectPicker::new(settings.theme, cx));
+        cx.subscribe(
+            &project_picker,
+            |this, _, event: &PickerEvent, cx| match event {
+                PickerEvent::Selected(id) => this.select_project(id, cx),
+                PickerEvent::NewProject => this.queue_picker(PickerRequest::NewProject, cx),
+                PickerEvent::Rename => this.queue_picker(PickerRequest::Rename, cx),
+                PickerEvent::Delete => this.queue_picker(PickerRequest::Delete, cx),
+            },
+        )
+        .detach();
         cx.observe(&settings_model, |this, model, cx| {
             this.settings = model.read(cx).value.clone();
             this.application.configure(&this.settings);
@@ -139,6 +167,8 @@ impl Workspace {
             this.backups.update(cx, |backups, cx| {
                 backups.set_theme(theme, cx);
             });
+            this.project_picker
+                .update(cx, |picker, cx| picker.set_theme(theme, cx));
             cx.notify();
         })
         .detach();
@@ -232,6 +262,8 @@ impl Workspace {
             projects,
             selected,
             deleting: None,
+            project_picker,
+            picker_request: None,
             project_form: None,
             project_confirm: false,
             backups,
@@ -412,6 +444,45 @@ impl Workspace {
         self.remember_selection();
         self.sync_project_views(cx);
         tracing::debug!(target: "app::ui", project = id, "Project selected");
+        cx.notify();
+    }
+
+    /// The projects as the titlebar picker lists them.
+    fn project_entries(&self) -> Vec<ProjectEntry> {
+        self.projects
+            .iter()
+            .map(|project| ProjectEntry {
+                id: project.id.clone(),
+                name: project.name.clone(),
+            })
+            .collect()
+    }
+
+    /// Why another project cannot be chosen now, when it cannot.
+    fn switch_blocker(&self, cx: &App) -> Option<String> {
+        if let Some(id) = &self.deleting {
+            let name = self
+                .projects
+                .iter()
+                .find(|project| &project.id == id)
+                .map(|project| project.name.as_str())
+                .unwrap_or("the project");
+            return Some(format!(
+                "Wait for {name} to be deleted before switching projects."
+            ));
+        }
+        if self.backups.read(cx).updating() {
+            return Some(
+                "Wait for the backup operation to finish before switching projects.".into(),
+            );
+        }
+        None
+    }
+
+    /// The picker asked for something that needs the window, which its
+    /// events do not carry: `render` does it.
+    fn queue_picker(&mut self, request: PickerRequest, cx: &mut Context<Self>) {
+        self.picker_request = Some(request);
         cx.notify();
     }
 
@@ -807,84 +878,6 @@ impl Workspace {
                             .child(section.label())
                     }),
             )
-            .child(
-                div()
-                    .mt_2()
-                    .px_3()
-                    .pt_2()
-                    .text_xs()
-                    .text_color(rgb(palette.text_muted))
-                    .child("Projects"),
-            )
-            .children(self.projects.iter().map(|project| {
-                let selected = project.id == self.selected;
-                let deleting = self.deleting.as_deref() == Some(project.id.as_str());
-                let id = project.id.clone();
-                div()
-                    .id(gpui::SharedString::from(id.clone()))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(30.0))
-                    .px_3()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_color(rgb(if selected {
-                        palette.text
-                    } else {
-                        palette.text_muted
-                    }))
-                    .when(deleting, |row| row.opacity(0.5))
-                    .when(selected, |row| row.bg(rgb(palette.element_selected)))
-                    .when(!selected && !deleting, |row| {
-                        row.hover(|row| row.bg(rgb(palette.element_hover)))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_project(&id, cx)))
-                    .child(if deleting {
-                        format!("Deleting {}…", project.name)
-                    } else {
-                        project.name.clone()
-                    })
-            }))
-            .child(
-                div()
-                    .id("new-project")
-                    .flex()
-                    .items_center()
-                    .h(px(30.0))
-                    .px_3()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_color(rgb(palette.text_muted))
-                    .hover(|row| row.bg(rgb(palette.element_hover)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_project_form(None, window, cx)
-                    }))
-                    .child("+ New project…"),
-            )
-            .when(
-                !self.selected.is_empty() && self.deleting.is_none(),
-                |sidebar| {
-                    sidebar.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .px_3()
-                            .pt_1()
-                            .child(text_button("rename-project", "Rename", palette, cx, |v, window, cx| {
-                                let project = v.selected_project();
-                                v.open_project_form(project, window, cx);
-                            }))
-                            .child(text_button(
-                                "delete-project",
-                                "Delete…",
-                                palette,
-                                cx,
-                                |v, _, cx| v.request_delete_project(cx),
-                            )),
-                    )
-                },
-            )
     }
 }
 
@@ -894,6 +887,31 @@ impl Render for Workspace {
             self.focus_exit = false;
             self.exit_focus[0].focus(window);
         }
+        if let Some(request) = self.picker_request.take() {
+            match request {
+                PickerRequest::NewProject => self.open_project_form(None, window, cx),
+                PickerRequest::Rename => {
+                    self.open_project_form(self.selected_project(), window, cx)
+                }
+                PickerRequest::Delete => {
+                    self.request_delete_project(cx);
+                    // The confirmation takes the keyboard: the titlebar gives it up.
+                    self.focus_handle.focus(window);
+                }
+            }
+        }
+        // A dialog covers the window: the titlebar menu gets out of its way.
+        if self.exit_confirmation || self.project_form.is_some() || self.project_confirm {
+            self.project_picker
+                .update(cx, |picker, cx| picker.close(cx));
+        }
+        // The picker lists the projects as this window holds them.
+        let selected = self.selected_project().map(|project| project.id);
+        let blocked = self.switch_blocker(cx);
+        let removing = self.deleting.is_some();
+        self.project_picker.update(cx, |picker, cx| {
+            picker.set(self.project_entries(), selected, blocked, removing, cx)
+        });
         let palette = self.settings.theme.palette(window.appearance());
         let navigation_visible = self.sidebar_open
             && (!self.logs_open || f32::from(window.viewport_size().width) >= 1000.);
@@ -980,7 +998,14 @@ impl Render for Workspace {
                     .pr(px(8.))
                     .child(
                         div()
+                            .max_w(px(260.))
+                            .min_w_0()
+                            .child(self.project_picker.clone()),
+                    )
+                    .child(
+                        div()
                             .id("titlebar-drag")
+                            .debug_selector(|| "titlebar-drag".into())
                             .h_full()
                             .flex_1()
                             .window_control_area(gpui::WindowControlArea::Drag)
@@ -995,6 +1020,7 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("open-settings")
+                            .debug_selector(|| "open-settings".into())
                             .tab_index(31)
                             .flex()
                             .items_center()
@@ -1314,4 +1340,255 @@ pub fn run() {
         });
     tracing::info!(target:"app::startup","Application stopping");
     let _ = logging::store().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    // No glob of `gpui`: it would also import the attribute macro `test`,
+    // which `#[gpui::test]` relies on resolving to the built-in one.
+    use super::{SELECTED_PROJECT, Workspace};
+    use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, px};
+    use sandbox_core::Project;
+    use sandbox_runtime::Runtime;
+    use sandbox_settings::settings::Settings;
+    use sandbox_ui::titlebar_style as titlebar;
+    use std::{path::PathBuf, sync::Arc};
+
+    struct Started {
+        root: PathBuf,
+        application: Arc<Runtime>,
+        executor: tokio::runtime::Runtime,
+    }
+
+    /// An application over a disposable directory that lists two projects.
+    /// They are saved after opening, so that no database manager starts.
+    fn application(label: &str) -> anyhow::Result<Started> {
+        let root = std::env::temp_dir().join(format!("sandbox-workspace-{label}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let executor = tokio::runtime::Runtime::new()?;
+        let application = Runtime::at(
+            root.join("application.sqlite3"),
+            executor.handle().clone(),
+            &Settings::default(),
+            false,
+        )?;
+        for name in ["Alpha", "Beta"] {
+            application.catalog.save_project(&Project {
+                id: name.to_lowercase(),
+                name: name.into(),
+                ..Project::default_project()
+            })?;
+        }
+        Ok(Started {
+            root,
+            application,
+            executor,
+        })
+    }
+
+    /// The log view reads the application's log store, which the application
+    /// sets up once per process. The tests keep their own panic reporting.
+    fn logs() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let report = std::panic::take_hook();
+            let settings = Settings::default();
+            crate::logging::init(None, settings.current_log_limit, settings.logging);
+            std::panic::set_hook(report);
+        });
+    }
+
+    impl Started {
+        fn finish(self) {
+            let _ = self.application.shutdown_blocking();
+            drop(self.executor);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Paints the window, as the platform does after every change.
+    fn paint(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear());
+    }
+
+    /// The box of a named element once the window shows the current state.
+    fn shown(cx: &mut VisualTestContext, selector: &'static str) -> Option<Bounds<Pixels>> {
+        paint(cx);
+        cx.debug_bounds(selector)
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = shown(cx, selector)
+            .unwrap_or_else(|| panic!("{selector} is not on screen"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+    }
+
+    /// A workspace window over the application, drawn once.
+    fn workspace<'a>(
+        cx: &'a mut TestAppContext,
+        started: &Started,
+    ) -> (gpui::Entity<Workspace>, &'a mut VisualTestContext) {
+        let (workspace, cx) = cx
+            .add_window_view(|window, cx| Workspace::new(window, started.application.clone(), cx));
+        paint(cx);
+        (workspace, cx)
+    }
+
+    /// The project the workspace shows.
+    fn selected(workspace: &gpui::Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+        cx.read(|cx| workspace.read(cx).selected.clone())
+    }
+
+    #[gpui::test]
+    async fn the_picker_sits_after_the_traffic_lights_and_switches_the_project(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        logs();
+        let started = application("picker").unwrap();
+        let (workspace, cx) = workspace(cx, &started);
+
+        // The titlebar: [traffic lights] [project ⌄] [drag area] [settings].
+        let trigger = shown(cx, "project-trigger").expect("the picker");
+        let drag = shown(cx, "titlebar-drag").expect("the drag area");
+        let settings = shown(cx, "open-settings").expect("the settings button");
+        let left = px(if cfg!(target_os = "macos") {
+            titlebar::TRAFFIC_LIGHT_PADDING
+        } else {
+            8.
+        });
+        assert_eq!(
+            trigger.left(),
+            left,
+            "The project follows the traffic lights"
+        );
+        assert!(
+            trigger.top() >= px(0.) && trigger.bottom() <= px(titlebar::TITLEBAR_HEIGHT),
+            "and stays inside the titlebar: {trigger:?}"
+        );
+        assert!(
+            drag.left() >= trigger.right(),
+            "The drag area follows the project"
+        );
+        assert!(
+            drag.right() <= settings.left(),
+            "and ends before the settings button"
+        );
+
+        assert_eq!(selected(&workspace, cx), "alpha", "The first project opens");
+
+        click(cx, "project-trigger");
+        let menu = shown(cx, "project-menu").expect("the open menu");
+        assert_eq!(
+            menu.left(),
+            trigger.left(),
+            "The menu opens under the project"
+        );
+        assert!(
+            menu.top() >= trigger.bottom(),
+            "and never covers it: {menu:?}"
+        );
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert!(
+            menu.right() <= width,
+            "The menu stays inside the window: {menu:?}"
+        );
+        click(cx, "project-option-1");
+        assert_eq!(
+            selected(&workspace, cx),
+            "beta",
+            "Choosing a project switches to it"
+        );
+        assert_eq!(
+            started
+                .application
+                .catalog
+                .setting::<String>(SELECTED_PROJECT)
+                .ok()
+                .as_deref(),
+            Some("beta"),
+            "and remembers it for the next start"
+        );
+        cx.update(|_, _| drop(workspace));
+        started.finish();
+    }
+
+    #[gpui::test]
+    async fn the_menus_actions_reach_the_workspace(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        logs();
+        let started = application("actions").unwrap();
+        let (workspace, cx) = workspace(cx, &started);
+        // The form that is open, with the project it renames, and whether the
+        // deletion is asked to confirm.
+        let state = |cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                let workspace = workspace.read(cx);
+                let form = workspace
+                    .project_form
+                    .as_ref()
+                    .map(|form| form.editing.as_ref().map(|project| project.id.clone()));
+                (form, workspace.project_confirm)
+            })
+        };
+        assert_eq!(state(cx), (None, false));
+
+        click(cx, "project-trigger");
+        click(cx, "project-action-0");
+        assert_eq!(
+            state(cx),
+            (Some(None), false),
+            "New project… opens the form for a new project"
+        );
+        cx.simulate_keystrokes("escape");
+        assert_eq!(state(cx), (None, false), "Escape closes the form");
+
+        click(cx, "project-trigger");
+        click(cx, "project-action-1");
+        assert_eq!(
+            state(cx),
+            (Some(Some("alpha".into())), false),
+            "Rename… opens the form on the selected project"
+        );
+        cx.simulate_keystrokes("escape");
+
+        click(cx, "project-trigger");
+        click(cx, "project-action-2");
+        assert_eq!(state(cx), (None, true), "Delete… asks to confirm");
+        assert!(
+            !cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .project_picker
+                    .read(cx)
+                    .holds_focus(window, cx)
+            }),
+            "The titlebar gives the keyboard up to the confirmation"
+        );
+        cx.update(|_, _| drop(workspace));
+        started.finish();
+    }
+
+    #[gpui::test]
+    async fn tab_leaves_the_open_menu(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        logs();
+        let started = application("tab").unwrap();
+        let (workspace, cx) = workspace(cx, &started);
+        click(cx, "project-trigger");
+        assert!(
+            cx.read(|cx| workspace.read(cx).project_picker.read(cx).is_open()),
+            "A click opens the menu"
+        );
+        // The window binds Tab to moving the focus; the menu follows suit.
+        cx.simulate_keystrokes("tab");
+        assert!(
+            !cx.read(|cx| workspace.read(cx).project_picker.read(cx).is_open()),
+            "Tab closes the menu instead of leaving it open without the focus"
+        );
+        assert_eq!(selected(&workspace, cx), "alpha", "and chooses nothing");
+        cx.update(|_, _| drop(workspace));
+        started.finish();
+    }
 }
