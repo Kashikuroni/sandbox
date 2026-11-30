@@ -39,8 +39,10 @@ struct Row {
     transfer: Transfer,
 }
 enum Event {
-    Local(Result<Snapshot, String>),
-    Listed(usize, Result<Option<Backup>, String>),
+    /// Checks carry the epoch they were started in; a project switch retires
+    /// every check still in flight.
+    Local(u64, Result<Snapshot, String>),
+    Listed(u64, usize, Result<Option<Backup>, String>),
     Progress(Progress),
     Finished(Result<Snapshot, DownloadError>),
     ImportFinished(Result<Snapshot, DownloadError>),
@@ -49,6 +51,7 @@ enum Event {
 pub struct BackupsView {
     service: Arc<Service>,
     revision: u64,
+    epoch: u64,
     project: Project,
     rows: [Row; 2],
     events: mpsc::Sender<Event>,
@@ -93,10 +96,12 @@ impl BackupsView {
             }
         })
         .detach();
-        let cache = service.cache_for(&Project::default_project()).ok();
-        let local_error = None;
-        let mut view = Self {
+        // No project is selected yet. The first `set_project` checks its cache;
+        // checking a placeholder here would race that check with a result for
+        // another cache.
+        Self {
             revision: service.revision.load(Ordering::Acquire),
+            epoch: 0,
             service,
             theme,
             project: Project::default_project(),
@@ -108,42 +113,53 @@ impl BackupsView {
                 error: None,
                 transfer: Transfer::Idle,
             }),
-            cache,
+            cache: None,
             local: Snapshot::default(),
             local_loading: false,
-            local_error,
+            local_error: None,
             cancel: None,
             integrity_check: false,
             cancelling: false,
             publishing: false,
             import_sizes: None,
             message: None,
-        };
-        view.check(cx);
-        view
+        }
     }
     pub fn busy(&self) -> bool {
         self.cancel.is_some() || self.local_loading || self.rows.iter().any(|row| row.loading)
+    }
+    /// A download, import or verification of this project is running. Its
+    /// progress belongs to this view, so the project cannot be switched away
+    /// from until it finishes; plain checks do not block switching.
+    pub fn updating(&self) -> bool {
+        self.cancel.is_some()
     }
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
     }
-    /// Switches the view to another project's cache slot and rechecks it.
+    /// Switches the view to another project's cache slot and rechecks it. Checks
+    /// still running for the previous project finish harmlessly: they report
+    /// under the retired epoch and are dropped.
     pub fn set_project(&mut self, project: &Project, cx: &mut Context<Self>) {
+        self.epoch += 1;
         self.project = project.clone();
         self.cache = self.service.cache_for(project).ok();
         self.message = None;
         self.local_error = None;
         self.local = Snapshot::default();
+        self.local_loading = false;
         self.import_sizes = None;
         for row in &mut self.rows {
+            row.loading = false;
             row.remote = None;
             row.error = None;
             row.transfer = Transfer::Idle;
             row.expanded = false;
         }
-        if !self.busy() && self.cache.is_some() {
+        // The check started here reads the cache as it is now.
+        self.revision = self.service.revision.load(Ordering::Acquire);
+        if !self.updating() && self.cache.is_some() {
             self.check(cx);
         }
         cx.notify();
@@ -170,6 +186,7 @@ impl BackupsView {
             && !self.current()
     }
     fn check_remote(&mut self) {
+        let epoch = self.epoch;
         for index in 0..2 {
             self.rows[index].loading = true;
             self.rows[index].error = None;
@@ -177,7 +194,7 @@ impl BackupsView {
             if let Err(error) = self
                 .service
                 .check_remote(&self.project, index, move |result| {
-                    let _ = events.send(Event::Listed(index, result));
+                    let _ = events.send(Event::Listed(epoch, index, result));
                 })
             {
                 self.rows[index].loading = false;
@@ -192,8 +209,9 @@ impl BackupsView {
         self.message = None;
         self.local_loading = true;
         let events = self.events.clone();
+        let epoch = self.epoch;
         if let Err(error) = self.service.check_local(&self.project, move |result| {
-            let _ = events.send(Event::Local(result));
+            let _ = events.send(Event::Local(epoch, result));
         }) {
             self.local_loading = false;
             self.local_error = Some(error.to_string());
@@ -343,25 +361,38 @@ impl BackupsView {
         }
     }
     fn handle(&mut self, event: Event, _: &mut Context<Self>) {
+        if matches!(
+            event,
+            Event::Finished(_) | Event::ImportFinished(_) | Event::IntegrityFinished(_)
+        ) {
+            // The operation announced its completion before this event was
+            // sent. Adopt the announcement so it does not start a second check
+            // that clears the result message.
+            self.revision = self.service.revision.load(Ordering::Acquire);
+        }
         match event {
-            Event::Local(result) => {
-                self.local_loading = false;
-                match result {
-                    Ok(local) => {
-                        self.local = local;
-                        self.local_error = None;
+            Event::Local(epoch, result) => {
+                if epoch == self.epoch {
+                    self.local_loading = false;
+                    match result {
+                        Ok(local) => {
+                            self.local = local;
+                            self.local_error = None;
+                        }
+                        Err(error) => self.local_error = Some(error),
                     }
-                    Err(error) => self.local_error = Some(error),
                 }
             }
-            Event::Listed(index, result) => {
-                let row = &mut self.rows[index];
-                row.loading = false;
-                match result {
-                    Ok(remote) => row.remote = remote,
-                    Err(error) => {
-                        row.remote = None;
-                        row.error = Some(error);
+            Event::Listed(epoch, index, result) => {
+                if epoch == self.epoch {
+                    let row = &mut self.rows[index];
+                    row.loading = false;
+                    match result {
+                        Ok(remote) => row.remote = remote,
+                        Err(error) => {
+                            row.remote = None;
+                            row.error = Some(error);
+                        }
                     }
                 }
             }
@@ -1079,5 +1110,222 @@ impl Render for RefreshTooltip {
             .bg(rgb(self.0.panel_background))
             .text_color(rgb(self.0.text))
             .child("Check for backup updates")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sandbox_core::operations::Operations;
+    use sandbox_platform::catalog::Catalog;
+    use std::path::PathBuf;
+
+    struct Application {
+        root: PathBuf,
+        catalog: Catalog,
+        service: Arc<Service>,
+        operations: Arc<Operations>,
+        executor: tokio::runtime::Runtime,
+    }
+    /// A backup service over a disposable application directory.
+    fn application(label: &str) -> anyhow::Result<Application> {
+        let root = std::env::temp_dir().join(format!("sandbox-backups-view-{label}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let executor = tokio::runtime::Runtime::new()?;
+        let operations = Operations::new(executor.handle().clone());
+        let catalog = Catalog::open(root.join("application.sqlite3"))?;
+        let service = Service::new(catalog.clone(), operations.clone())?;
+        Ok(Application {
+            root,
+            catalog,
+            service,
+            operations,
+            executor,
+        })
+    }
+    impl Application {
+        fn finish(self) {
+            drop(self.service);
+            self.executor.block_on(self.operations.join());
+            drop(self.executor);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    /// Publishes a pair of placeholder archives for a project, the way a
+    /// finished download leaves it.
+    fn publish(catalog: &Catalog, project: &str, generation: &str) -> anyhow::Result<()> {
+        let cache = backup_cache::Cache::for_database(catalog.database.clone())?;
+        let directory = cache.directory(generation)?;
+        std::fs::create_dir_all(&directory)?;
+        let records = backup_cache::FILES
+            .iter()
+            .map(|name| -> anyhow::Result<_> {
+                let path = directory.join(name);
+                std::fs::write(&path, b"archive")?;
+                let modified = std::fs::metadata(&path)?.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+                Ok(serde_json::json!({
+                    "key": name,
+                    "size": 7,
+                    "modified": "2026-01-01T00:00:00Z",
+                    "etag": null,
+                    "sha256": "",
+                    "local_modified": {"seconds": modified.as_secs(), "nanos": modified.subsec_nanos()},
+                }))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // An imported pair's origin is the untagged unit variant: null.
+        let manifest = serde_json::json!({"generation": generation, "origin": null, "records": records});
+        catalog.save_backup_manifest(project, &manifest.to_string())?;
+        Ok(())
+    }
+    fn view(cx: &mut gpui::TestAppContext, application: &Application) -> gpui::Entity<BackupsView> {
+        cx.update(|cx| cx.new(|cx| BackupsView::new(application.service.clone(), ThemeMode::Light, cx)))
+    }
+    /// What `Workspace::new` does for the project selected at startup.
+    fn select(cx: &mut gpui::TestAppContext, view: &gpui::Entity<BackupsView>, id: &str) {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_project(
+                    &Project {
+                        id: id.into(),
+                        ..Project::default_project()
+                    },
+                    cx,
+                )
+            })
+        });
+    }
+    /// Polls until the view is idle and `done` holds, then for two more turns
+    /// of its loop so that late results would have been reported.
+    fn settle(
+        cx: &mut gpui::TestAppContext,
+        view: &gpui::Entity<BackupsView>,
+        done: impl Fn(&BackupsView) -> bool,
+    ) {
+        let mut idle = 0;
+        for _ in 0..1000 {
+            // The loop turns every 100 ms of real time.
+            std::thread::sleep(Duration::from_millis(10));
+            cx.executor().run_until_parked();
+            let ready = cx.read(|cx| {
+                let view = view.read(cx);
+                !view.busy() && done(view)
+            });
+            idle = if ready { idle + 1 } else { 0 };
+            if idle == 25 {
+                return;
+            }
+        }
+        panic!("The backup checks did not finish");
+    }
+    /// The published generation, whether both files are valid, and the local
+    /// check's error.
+    type Shown = (Option<String>, [bool; 2], Option<String>);
+    fn shown(cx: &gpui::TestAppContext, view: &gpui::Entity<BackupsView>) -> Shown {
+        cx.read(|cx| {
+            let view = view.read(cx);
+            (
+                view.local.pair.as_ref().map(|pair| pair.generation.clone()),
+                view.local.valid,
+                view.local_error.clone(),
+            )
+        })
+    }
+
+    #[gpui::test]
+    async fn a_projects_downloaded_pair_is_shown_at_startup(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let application = application("startup").unwrap();
+        publish(&application.catalog, "delta", "pair-1-1-1").unwrap();
+        let view = view(cx, &application);
+        select(cx, &view, "delta");
+        settle(cx, &view, |view| !view.local_loading);
+        assert_eq!(
+            shown(cx, &view),
+            (Some("pair-1-1-1".into()), [true; 2], None),
+            "The downloaded pair is shown without pressing refresh"
+        );
+        cx.update(|_cx| drop(view));
+        application.finish();
+    }
+
+    #[gpui::test]
+    async fn switching_during_a_check_shows_the_new_projects_cache(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let application = application("switch").unwrap();
+        publish(&application.catalog, "alpha", "pair-1-1-1").unwrap();
+        let view = view(cx, &application);
+        select(cx, &view, "alpha");
+        settle(cx, &view, |view| !view.local_loading);
+        assert_eq!(shown(cx, &view).0.as_deref(), Some("pair-1-1-1"));
+        cx.update(|cx| view.update(cx, |view, cx| view.check(cx))); // Alpha is rechecked …
+        assert!(cx.read(|cx| view.read(cx).busy()));
+        select(cx, &view, "beta"); // … while the user switches to a project without a pair.
+        settle(cx, &view, |view| !view.local_loading);
+        assert_eq!(
+            shown(cx, &view),
+            (None, [false; 2], None),
+            "The new project is checked for itself; the old check does not block it"
+        );
+        cx.update(|_cx| drop(view));
+        application.finish();
+    }
+
+    #[gpui::test]
+    async fn a_pair_published_elsewhere_is_shown_without_refresh(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let application = application("prepared").unwrap();
+        let view = view(cx, &application);
+        select(cx, &view, "delta");
+        settle(cx, &view, |view| !view.local_loading);
+        assert_eq!(shown(cx, &view).0, None);
+        // "Prepare databases" downloaded a pair on its own and announced it.
+        publish(&application.catalog, "delta", "pair-1-1-1").unwrap();
+        application.service.revision.fetch_add(1, Ordering::Release);
+        settle(cx, &view, |view| view.local.pair.is_some());
+        assert_eq!(
+            shown(cx, &view),
+            (Some("pair-1-1-1".into()), [true; 2], None),
+            "The announcement rechecks the cache without a refresh click"
+        );
+        cx.update(|_cx| drop(view));
+        application.finish();
+    }
+
+    #[gpui::test]
+    async fn late_results_of_a_retired_check_are_dropped(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let application = application("late").unwrap();
+        publish(&application.catalog, "alpha", "pair-1-1-1").unwrap();
+        publish(&application.catalog, "beta", "pair-2-2-2").unwrap();
+        let view = view(cx, &application);
+        select(cx, &view, "alpha");
+        settle(cx, &view, |view| !view.local_loading);
+        let retired = cx.read(|cx| view.read(cx).local.pair.clone()).unwrap();
+        select(cx, &view, "beta");
+        settle(cx, &view, |view| !view.local_loading);
+        // Alpha's slow S3 listing and local check report only now.
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                let epoch = view.epoch - 1;
+                let stale = Snapshot {
+                    pair: Some(retired),
+                    valid: [true; 2],
+                    warnings: Vec::new(),
+                };
+                view.handle(Event::Local(epoch, Ok(stale)), cx);
+                view.handle(Event::Local(epoch, Err("late failure".into())), cx);
+                for index in 0..2 {
+                    view.handle(Event::Listed(epoch, index, Err("late failure".into())), cx);
+                }
+            })
+        });
+        assert_eq!(
+            shown(cx, &view),
+            (Some("pair-2-2-2".into()), [true; 2], None),
+            "The previous project's results neither replace the pair nor fail the check"
+        );
+        cx.update(|_cx| drop(view));
+        application.finish();
     }
 }

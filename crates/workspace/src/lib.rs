@@ -44,6 +44,9 @@ enum Section {
     Sandboxes,
 }
 
+/// Catalog setting holding the project to reopen at the next start.
+const SELECTED_PROJECT: &str = "selected_project";
+
 impl Section {
     const ALL: [Self; 3] = [Self::Backups, Self::Processes, Self::Sandboxes];
 
@@ -211,9 +214,12 @@ impl Workspace {
             }
         })
         .detach();
-        let selected = projects
-            .first()
-            .map(|project| project.id.clone())
+        let selected = application
+            .catalog
+            .setting::<String>(SELECTED_PROJECT)
+            .ok()
+            .filter(|id| projects.iter().any(|project| &project.id == id))
+            .or_else(|| projects.first().map(|project| project.id.clone()))
             .unwrap_or_default();
         let mut workspace = Self {
             application,
@@ -361,6 +367,16 @@ impl Workspace {
                 .first()
                 .map(|project| project.id.clone())
                 .unwrap_or_default();
+            self.remember_selection();
+        }
+    }
+    fn remember_selection(&self) {
+        if let Err(error) = self
+            .application
+            .catalog
+            .save_setting(SELECTED_PROJECT, &self.selected)
+        {
+            tracing::warn!(target: "app::ui", %error, "Could not remember the selected project");
         }
     }
 
@@ -383,14 +399,17 @@ impl Workspace {
     }
 
     fn select_project(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Checks may still be running for the previous project: their results
+        // are retired. Only an operation in progress pins the selection.
         if self.deleting.is_some()
             || self.selected == id
-            || self.backups.read(cx).busy()
+            || self.backups.read(cx).updating()
             || !self.projects.iter().any(|project| project.id == id)
         {
             return;
         }
         self.selected = id.to_string();
+        self.remember_selection();
         self.sync_project_views(cx);
         tracing::debug!(target: "app::ui", project = id, "Project selected");
         cx.notify();
@@ -589,6 +608,7 @@ impl Workspace {
                             self.project_form = None;
                             self.load_projects();
                             self.selected = id;
+                            self.remember_selection();
                             self.sync_project_views(cx);
                             self.focus_handle.focus(window);
                         }

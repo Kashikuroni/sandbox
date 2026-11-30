@@ -19,3 +19,6 @@ sandbox_backups.workspace = true
 sandbox_sandboxes.workspace = true
 sandbox_runtime.workspace = true
 sandbox_core.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

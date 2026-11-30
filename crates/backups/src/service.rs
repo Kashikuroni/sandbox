@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 pub struct Service {
@@ -67,6 +68,11 @@ impl Service {
     pub fn busy(&self) -> bool {
         self.activity.load(Ordering::Acquire) > 0
     }
+    /// Announces a new published pair before its caller is notified, so views
+    /// refresh however the pair was prepared.
+    fn published(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
     /// Shared cache: serialize preparation, reuse manual updates, cancel only our own download.
     pub fn ensure_latest(
         self: &Arc<Self>,
@@ -74,10 +80,7 @@ impl Service {
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(String, Option<f32>) + Send + Sync + 'static,
     ) -> Result<()> {
-        use std::{
-            sync::{TryLockError, mpsc},
-            time::Duration,
-        };
+        use std::sync::{TryLockError, mpsc};
         let check = || -> Result<()> {
             ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
             Ok(())
@@ -259,12 +262,13 @@ impl Service {
         let cache = self.cache_for(project)?;
         let id = project.id.clone();
         let action = control.clone();
+        let service = self.clone();
         let registration=self.operations.spawn("Download backups",move |job|async move {
             let _release=release;let _activity=activity;
             let mut cancel=job.cancellation();if job.flag.load(Ordering::Acquire){action.cancel();}
             let work=backup_cache::update(cache,&id,storage,remote,action.clone(),progress);tokio::pin!(work);
             let result=tokio::select!{biased;_=cancel.changed()=>{action.cancel();work.await},result=&mut work=>result};
-            complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
+            complete(&job,&result);service.published();let outcome=outcome(&result);finished(result);outcome
         });
         registration?;
         Ok(control)
@@ -288,13 +292,14 @@ impl Service {
         let cache = self.cache_for(project)?;
         let id = project.id.clone();
         let action = control.clone();
+        let service = self.clone();
         self.operations.spawn("Verify backups",move |job|async move {
             let _release=release;let _activity=activity;let mut cancel=job.cancellation();
             if job.flag.load(Ordering::Acquire){action.cancel();}
             let check=action.clone();let mut worker=tokio::task::spawn_blocking(move ||backup_cache::verify_local(cache,&id,check,progress));
             let joined=tokio::select!{biased;_=cancel.changed()=>{action.cancel();worker.await},result=&mut worker=>result};
             let result=joined.unwrap_or_else(|error|Err(DownloadError::Failed(error.to_string())));
-            complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
+            complete(&job,&result);service.published();let outcome=outcome(&result);finished(result);outcome
         })?;
         Ok(control)
     }
@@ -319,12 +324,13 @@ impl Service {
         let cache = self.cache_for(project)?;
         let id = project.id.clone();
         let action = control.clone();
+        let service = self.clone();
         self.operations.spawn("Import backups",move |job|async move {
             let _release=release;let _activity=activity;let mut cancel=job.cancellation();
             if job.flag.load(Ordering::Acquire){action.cancel();}
             let work=backup_cache::import(cache,&id,files,action.clone(),progress);tokio::pin!(work);
             let result=tokio::select!{biased;_=cancel.changed()=>{action.cancel();work.await},result=&mut work=>result};
-            complete(&job,&result);let outcome=outcome(&result);finished(result);outcome
+            complete(&job,&result);service.published();let outcome=outcome(&result);finished(result);outcome
         })?;
         Ok(control)
     }
@@ -345,6 +351,7 @@ fn outcome(result: &std::result::Result<Snapshot, DownloadError>) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive_check::fixtures;
     #[test]
     fn cancelling_a_waiting_preparation_does_not_cancel_another_cache_operation() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
@@ -410,6 +417,63 @@ mod tests {
         assert!(error.to_string().contains("S3 connection"), "{error:#}");
         executor.block_on(operations.join());
         drop(service);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_import_announces_its_pair_before_notifying_and_a_check_stays_silent() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "sandbox-revision-{}",
+            sandbox_platform::docker::nonce()?
+        ));
+        let executor = tokio::runtime::Runtime::new()?;
+        let operations = Operations::new(executor.handle().clone());
+        let catalog = Catalog::open(root.join("application.sqlite3"))?;
+        let service = Service::new(catalog, operations.clone())?;
+        let project = Project::default_project();
+        let files = [
+            root.join("in-clickhouse.tar.zst"),
+            root.join("in-mysql.xbstream.zst"),
+        ];
+        std::fs::write(&files[0], fixtures::compress(&fixtures::tar_bytes()))?;
+        std::fs::write(&files[1], fixtures::compress(&fixtures::xb_bytes()))?;
+        let before = service.revision.load(Ordering::Acquire);
+        let (send, receive) = std::sync::mpsc::channel();
+        let observed = service.clone();
+        service.import(
+            &project,
+            files,
+            |_| {},
+            move |_| {
+                let _ = send.send(observed.revision.load(Ordering::Acquire));
+            },
+        )?;
+        let announced = receive.recv_timeout(Duration::from_secs(30))?;
+        assert_eq!(
+            announced,
+            before + 1,
+            "The pair is announced before its caller learns that it is published"
+        );
+        // A check only reads the cache; announcing again would recheck forever.
+        let (send, receive) = std::sync::mpsc::channel();
+        service.check_local(&project, move |result| {
+            let _ = send.send(
+                result
+                    .map(|snapshot| snapshot.imported())
+                    .map_err(anyhow::Error::msg),
+            );
+        })?;
+        let imported = receive.recv_timeout(Duration::from_secs(30))??;
+        assert!(imported, "The check reads the announced pair");
+        assert_eq!(
+            service.revision.load(Ordering::Acquire),
+            before + 1,
+            "A check does not announce a change"
+        );
+        executor.block_on(operations.join());
+        drop(service);
+        drop(executor);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
