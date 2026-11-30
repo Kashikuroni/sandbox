@@ -105,7 +105,8 @@ struct ProjectForm {
     editing: Option<Project>,
     name: gpui::Entity<TextInput>,
     prefix: gpui::Entity<TextInput>,
-    /// Backups location: a chosen project folder, or None for the application folder.
+    /// The chosen project folder: its `backups` subfolder holds the pair.
+    /// None for the application folder.
     folder: Option<std::path::PathBuf>,
     /// S3 connection fields: endpoint, bucket, region, access key, secret key.
     connection: [gpui::Entity<TextInput>; 5],
@@ -370,7 +371,7 @@ impl Workspace {
             .p_8()
             .child(div().text_xl().child("Welcome to Sandbox"))
             .child(div().max_w(px(480.)).text_sm().text_center().text_color(rgb(palette.text_muted)).child(
-                "Create a project to download database backups from S3 or import local archives. Backups can live in the application folder or in a project folder of your choice.",
+                "Create a project to download database backups from S3 or import local archives. Backups are kept in the application folder or in the backups subfolder of a project folder of your choice.",
             ))
             .child(text_button(
                 "welcome-new-project",
@@ -569,7 +570,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose the folder where backups will be stored".into()),
+            prompt: Some("Choose the project folder. Backups are kept in its backups subfolder".into()),
         });
         cx.spawn(async move |view, cx| {
             let mut path = match receiver.await {
@@ -727,11 +728,6 @@ impl Workspace {
 
     fn project_form_modal(&self, p: Palette, cx: &Context<Self>) -> Div {
         let form = self.project_form.as_ref().expect("project form");
-        let folder_nonempty = form.folder.as_ref().is_some_and(|dir| {
-            std::fs::read_dir(dir)
-                .map(|mut entries| entries.next().is_some())
-                .unwrap_or(false)
-        });
         div().absolute().inset_0().bg(gpui::black().opacity(0.3)).occlude().flex().items_center().justify_center()
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
@@ -765,14 +761,14 @@ impl Workspace {
                             .child(div().text_sm().text_color(rgb(p.text_muted)).child(
                                 form.folder.clone().map(|dir| dir.display().to_string()).unwrap_or_default(),
                             ))
+                            // The folder may hold the user's own files: only the
+                            // subfolder belongs to the app.
+                            .child(div().text_sm().text_color(rgb(p.text_muted)).child(
+                                "Backups are kept in the backups subfolder of this folder; its other files are left alone.",
+                            ))
                             .child(text_button("choose-project-folder", "Choose another folder…", p, cx, |v, _, cx| {
                                 v.choose_project_folder(cx);
-                            })))
-                        .when(folder_nonempty, |el| el.child(
-                            div().text_sm().text_color(rgb(p.text_muted)).child(
-                                "The selected folder is not empty. We recommend a dedicated folder for backups.",
-                            ),
-                        )))
+                            }))))
                 })
                 .child(div().text_sm().text_color(rgb(p.text_muted)).child("S3 connection (optional)"))
                 .children(form.connection.iter().cloned())
