@@ -8,6 +8,7 @@ use crate::{
 use gpui::{Context, Div, Render, Window, div, prelude::*, px, rgb};
 use sandbox_backups::service::Service;
 use sandbox_core::Project;
+use sandbox_ui::meter::progress_value;
 use sandbox_ui::selectable_text::SelectableText;
 use std::sync::{Arc, atomic::Ordering};
 use std::{
@@ -828,23 +829,6 @@ impl BackupsView {
         }
         content
     }
-}
-fn progress_value(width: f32, text: String) -> Div {
-    let mut value = div()
-        .w(px(width))
-        .flex_shrink_0()
-        .text_right()
-        .overflow_hidden()
-        .text_ellipsis()
-        .child(text);
-    value
-        .text_style()
-        .get_or_insert_with(Default::default)
-        .font_features = Some(gpui::FontFeatures(std::sync::Arc::new(vec![(
-        "tnum".into(),
-        1,
-    )])));
-    value
 }
 
 fn control(
