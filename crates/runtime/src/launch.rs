@@ -1,4 +1,4 @@
-//! One user command coordinates backup freshness and the database lifecycle.
+//! One user command coordinates backup availability and the database lifecycle.
 use super::*;
 use sandbox_core::Project;
 use sandbox_sandboxes::sandbox::Action;
@@ -22,7 +22,9 @@ impl Runtime {
                 controller.reconcile()?;
                 let cancel = controller.cancellation();
                 anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
-                // A normal start never refreshes an existing generation, even if S3 has newer data.
+                // A normal start never refreshes an existing generation, even if S3 has
+                // newer data. A replacing one takes the pair the project has, imported or
+                // downloaded, and downloads only when there is none.
                 if replace_databases || !controller.has_database_data()? {
                     let backups = runtime.backups();
                     backups.ensure_latest(&project, &cancel, move |stage, fraction| {

@@ -68,7 +68,10 @@ impl Service {
     fn published(&self) {
         self.revision.fetch_add(1, Ordering::Release);
     }
-    /// Shared cache: serialize preparation, reuse manual updates, cancel only our own download.
+    /// Prepares the project with the pair it already has, imported or
+    /// downloaded, and downloads one only when there is none: a newer pair is
+    /// brought by an explicit Update. Shared cache: serialize preparation,
+    /// reuse manual updates, cancel only our own download.
     pub fn ensure_latest(
         self: &Arc<Self>,
         project: &Project,
@@ -79,9 +82,6 @@ impl Service {
         let check = || -> Result<()> {
             ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
             Ok(())
-        };
-        let Some(project_storage) = project.storage.clone() else {
-            anyhow::bail!("Configure the project's S3 connection or import backups locally")
         };
         progress("Checking current backups…".into(), None);
         let _gate = loop {
@@ -94,11 +94,20 @@ impl Service {
                 }
             }
         };
-        let (storage, _activity) = self.reserve(&project_storage);
+        let cache = self.cache_for(project)?;
+        // The pair the project already has is used as it is. One that a manual
+        // update is about to publish is worth waiting for.
         while self.update.lock().unwrap().get(&project.id).is_some() {
             check()?;
             std::thread::sleep(Duration::from_millis(100));
         }
+        if !cache.load(&project.id)?.missing() {
+            return Ok(());
+        }
+        let Some(project_storage) = project.storage.clone() else {
+            anyhow::bail!("Configure the project's S3 connection or import backups locally")
+        };
+        let (storage, _activity) = self.reserve(&project_storage);
         let prefixes = [
             project.prefix_for(backup_cache::SOURCES[0].1),
             project.prefix_for(backup_cache::SOURCES[1].1),
@@ -113,10 +122,10 @@ impl Service {
         })?;
         let totals = [remote[0].size, remote[1].size];
         let progress = Arc::new(progress);
-        let cache = self.cache_for(project)?;
         loop {
             check()?;
-            if cache.load(&project.id)?.current(&storage, &remote) {
+            // A manual update may have published a pair meanwhile.
+            if !cache.load(&project.id)?.missing() {
                 return Ok(());
             }
             if self.update.lock().unwrap().get(&project.id).is_some() {
@@ -471,5 +480,138 @@ mod tests {
         drop(executor);
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    /// A service whose default project holds a verified imported pair, made
+    /// from the fixture archives.
+    fn with_imported_pair(name: &str) -> Result<(Arc<Service>, tokio::runtime::Runtime, PathBuf)> {
+        let root = std::env::temp_dir().join(format!(
+            "sandbox-{name}-{}",
+            sandbox_platform::docker::nonce()?
+        ));
+        let executor = tokio::runtime::Runtime::new()?;
+        let operations = Operations::new(executor.handle().clone());
+        let catalog = Catalog::open(root.join("application.sqlite3"))?;
+        let service = Service::new(catalog, operations.clone())?;
+        let files = [
+            root.join("in-clickhouse.tar.zst"),
+            root.join("in-mysql.xbstream.zst"),
+        ];
+        std::fs::write(&files[0], fixtures::compress(&fixtures::tar_bytes()))?;
+        std::fs::write(&files[1], fixtures::compress(&fixtures::xb_bytes()))?;
+        let (send, receive) = std::sync::mpsc::channel();
+        service.import(
+            &Project::default_project(),
+            files,
+            |_| {},
+            move |result| {
+                let _ = send.send(result.map(|_| ()).map_err(|error| format!("{error:?}")));
+            },
+        )?;
+        receive
+            .recv_timeout(Duration::from_secs(30))?
+            .map_err(anyhow::Error::msg)?;
+        Ok((service, executor, root))
+    }
+    fn finished(
+        service: Arc<Service>,
+        executor: tokio::runtime::Runtime,
+        root: PathBuf,
+    ) -> Result<()> {
+        executor.block_on(service.operations.join());
+        drop(service);
+        drop(executor);
+        Ok(std::fs::remove_dir_all(root)?)
+    }
+    /// Everything the preparation of `project` reports, in order.
+    fn prepared(service: &Arc<Service>, project: &Project) -> Result<Vec<(String, Option<f32>)>> {
+        let (send, receive) = std::sync::mpsc::channel();
+        let result = service.ensure_latest(
+            project,
+            &std::sync::atomic::AtomicBool::new(false),
+            move |stage, fraction| {
+                let _ = send.send((stage, fraction));
+            },
+        );
+        // The callback is gone with the preparation, so nothing more is coming.
+        let reported = receive.try_iter().collect();
+        result?;
+        Ok(reported)
+    }
+    fn checking() -> (String, Option<f32>) {
+        ("Checking current backups…".into(), None)
+    }
+    /// A complete S3 connection nothing listens on: one request to it fails.
+    fn unreachable_storage() -> StorageConfig {
+        StorageConfig {
+            endpoint: "http://127.0.0.1:1".into(),
+            bucket: "bucket".into(),
+            region: "us-east-1".into(),
+            access_key: "key".into(),
+            secret_key: "secret".into(),
+        }
+    }
+
+    #[test]
+    fn preparing_uses_a_verified_local_pair_without_asking_s3() -> Result<()> {
+        let (service, executor, root) = with_imported_pair("local-pair")?;
+        let mut project = Project::default_project();
+        project.storage = Some(unreachable_storage());
+        assert_eq!(
+            prepared(&service, &project)?,
+            [checking()],
+            "An imported pair is prepared as it is, whatever S3 holds"
+        );
+        // The same pair serves a project that has no S3 connection at all.
+        project.storage = None;
+        assert_eq!(prepared(&service, &project)?, [checking()]);
+        // Without a pair S3 is asked, and a connection that fails is reported.
+        project.storage = Some(unreachable_storage());
+        project.id = "bare".into();
+        let error = prepared(&service, &project)
+            .err()
+            .context("A project without a pair still downloads it")?;
+        assert!(
+            format!("{error:#}").contains("Could not list bucket"),
+            "S3 was asked for its latest pair: {error:#}"
+        );
+        finished(service, executor, root)
+    }
+
+    #[test]
+    fn preparing_keeps_an_older_downloaded_pair_until_an_update() -> Result<()> {
+        let (service, executor, root) = with_imported_pair("older-pair")?;
+        let storage = unreachable_storage();
+        let mut project = Project::default_project();
+        project.storage = Some(storage.clone());
+        // The same files as a pair downloaded earlier, from a listing that has
+        // moved on since.
+        let pair = service
+            .cache_for(&project)?
+            .load(&project.id)?
+            .pair
+            .context("The imported pair")?;
+        let records = std::array::from_fn(|index| backup_cache::Record {
+            key: format!("earlier/{}", backup_cache::FILES[index]),
+            size: pair.records[index].size,
+            modified: "2026-01-01T00:00:00Z".into(),
+            etag: Some("earlier".into()),
+            sha256: pair.records[index].sha256.clone(),
+            local_modified: None,
+            verification_error: None,
+        });
+        let older = backup_cache::Pair {
+            generation: pair.generation,
+            origin: backup_cache::Origin::new(&storage),
+            records,
+        };
+        Catalog::open(service.database.clone())?
+            .save_backup_manifest(&project.id, &serde_json::to_string(&older)?)?;
+        assert_eq!(
+            prepared(&service, &project)?,
+            [checking()],
+            "A downloaded pair is not replaced from S3 either: Update does that"
+        );
+        finished(service, executor, root)
     }
 }
