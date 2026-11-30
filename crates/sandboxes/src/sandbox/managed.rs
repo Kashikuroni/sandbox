@@ -132,24 +132,32 @@ impl Manager {
                     }
                 }
             }
-            for suffix in ["extract", "prepare", "space"] {
+            for suffix in ["extract", "prepare", "space", "unpack"] {
                 let name = self.store.container(&instance, suffix);
-                if names.contains(&name) {
-                    let value = self.inspect("container", &name)?;
-                    ensure!(
-                        restore_helper(
-                            &value,
-                            &self.store.owner,
-                            &instance.id,
-                            &self.store.volume(&instance, 0)
-                        ),
-                        "Restore helper ownership is ambiguous"
-                    );
-                    resources.containers.insert(
-                        format!("helper:{suffix}"),
-                        value["Id"].as_str().context("Helper ID missing")?.into(),
-                    );
+                if !names.contains(&name) {
+                    continue;
                 }
+                // Only a sandbox with a recorded backup set ever had an unpacker.
+                    let (volume, destination) = if suffix == "unpack" {
+                        (backup_source(&instance)?, "/out")
+                } else {
+                    (self.store.volume(&instance, 0), "/var/lib/mysql")
+                };
+                let value = self.inspect("container", &name)?;
+                ensure!(
+                    restore_helper(
+                        &value,
+                        &self.store.owner,
+                        &instance.id,
+                        &volume,
+                        destination,
+                    ),
+                    "Restore helper ownership is ambiguous"
+                );
+                resources.containers.insert(
+                    format!("helper:{suffix}"),
+                    value["Id"].as_str().context("Helper ID missing")?.into(),
+                );
             }
             saved.managed.insert(instance.id.clone(), resources);
         }
@@ -184,11 +192,17 @@ impl Manager {
                 .volume(instance, if role == "mysql" { 0 } else { 1 });
             ensure!(
                 if role.starts_with("helper:") {
+                    let (volume, destination) = if role == "helper:unpack" {
+                        (backup_source(instance)?, "/out")
+                    } else {
+                        (self.store.volume(instance, 0), "/var/lib/mysql")
+                    };
                     restore_helper(
                         &value,
                         &self.store.owner,
                         &instance.id,
-                        &self.store.volume(instance, 0),
+                        &volume,
+                        destination,
                     )
                 } else {
                     database_container(&value, &self.store.owner, &instance.id, role, &volume)
@@ -391,7 +405,26 @@ fn database_container(
             })
         })
 }
-fn restore_helper(value: &Value, owner: &str, instance: &str, volume: &str) -> bool {
+/// The backup volume a sandbox was restored from: its recorded backup set, named by the
+/// backups crate. Only naming is asked of it, so no module of this one is needed here.
+fn backup_source(instance: &Instance) -> Result<String> {
+    crate::backup_cache::Cache::backup_volume(
+        instance
+            .backup_set
+            .as_deref()
+            .context("Sandbox has no backup set")?,
+    )
+}
+/// A restore helper is one of ours by labels and image, and mounts the one volume its job
+/// needs at the place it needs it. The volume is always named: a helper mounting anything
+/// else under our labels is not ours to remove.
+fn restore_helper(
+    value: &Value,
+    owner: &str,
+    instance: &str,
+    volume: &str,
+    destination: &str,
+) -> bool {
     value["Labels"][OWNER_LABEL] == owner
         && value["Labels"][INSTANCE_LABEL] == instance
         && value["Labels"]["ru.mentormarketplace.sandbox.role"] == "restore_helper"
@@ -400,13 +433,35 @@ fn restore_helper(value: &Value, owner: &str, instance: &str, volume: &str) -> b
             .is_some_and(|i| i.starts_with("percona/percona-xtrabackup:"))
         && value["Mounts"].as_array().is_some_and(|m| {
             m.iter().any(|m| {
-                m["Type"] == "volume" && m["Name"] == volume && m["Destination"] == "/var/lib/mysql"
+                m["Type"] == "volume" && m["Name"] == volume && m["Destination"] == destination
             })
         })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_helper_is_known_by_its_exact_volume_and_destination() {
+        let helper = |volume: &str, destination: &str| {
+            json!({
+                "Labels":{OWNER_LABEL:"o",INSTANCE_LABEL:"g","ru.mentormarketplace.sandbox.role":"restore_helper"},
+                "Image":"percona/percona-xtrabackup:8.4",
+                "Mounts":[{"Type":"volume","Name":volume,"Destination":destination}]
+            })
+        };
+        let mysql = helper("sp-o-g-mysql-data", "/var/lib/mysql");
+        assert!(restore_helper(&mysql, "o", "g", "sp-o-g-mysql-data", "/var/lib/mysql"));
+        let unpack = helper("sp-backup-pair-1-2-3", "/out");
+        assert!(restore_helper(&unpack, "o", "g", "sp-backup-pair-1-2-3", "/out"));
+        // The same labels and image do not make a helper mounting another volume ours.
+        assert!(!restore_helper(&unpack, "o", "g", "sp-backup-pair-9-9-9", "/out"));
+        assert!(!restore_helper(&mysql, "o", "g", "sp-backup-pair-1-2-3", "/var/lib/mysql"));
+        // Nor one mounting the right volume somewhere else, or a bind instead of a volume.
+        assert!(!restore_helper(&unpack, "o", "g", "sp-backup-pair-1-2-3", "/var/lib/mysql"));
+        let mut bound = unpack.clone();
+        bound["Mounts"][0]["Type"] = json!("bind");
+        assert!(!restore_helper(&bound, "o", "g", "sp-backup-pair-1-2-3", "/out"));
+    }
     #[test]
     fn owner_label_alone_never_authorizes_application_deletion() {
         let mut v = json!({"Labels":{OWNER_LABEL:"o",INSTANCE_LABEL:"g"},"Image":"percona/percona-server:8.4","Mounts":[{"Type":"volume","Name":"v","Destination":"/var/lib/mysql"}]});

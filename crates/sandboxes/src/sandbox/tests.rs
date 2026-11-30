@@ -116,6 +116,60 @@ fn compose_is_pinned_separated_labelled_and_contains_no_credentials() -> Result<
     Ok(())
 }
 
+#[test]
+fn compose_mounts_the_backup_volume_read_only_under_the_backups_disk() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("sandbox-compose-{}", crate::docker::nonce()?));
+    let store = Store::open(
+        Catalog::open(root.join("application.sqlite3"))?,
+        &sandbox_core::Project::default_project(),
+    )?;
+    let id = crate::docker::nonce()?;
+    let instance = Instance {
+        id: id.clone(),
+        project: format!("sp-{}-{}", &store.owner[..12], &id[..12]),
+        ports: [0; 3],
+        dynamic_ports: true,
+        backups: ["ch/x".into(), "mysql/x".into()],
+        backup_set: Some("pair-123456-1-0".into()),
+        created: String::new(),
+        tables: [0; 2],
+    };
+    let volume = crate::backup_cache::Cache::backup_volume("pair-123456-1-0")?;
+    assert_eq!(volume, "sp-backup-pair-123456-1-0");
+    let with = compose_definition(&store, &instance, Some(&volume), &crate::docker::nonce()?)?;
+    let mounts = with["services"]["clickhouse"]["volumes"]
+        .as_array()
+        .context("ClickHouse mounts")?;
+    let source = mounts
+        .iter()
+        .find(|m| m["target"] == "/backups/clickhouse")
+        .context("backup volume is not mounted")?;
+    assert_eq!(source["type"], "volume");
+    assert_eq!(source["source"], volume);
+    assert_eq!(source["read_only"], true);
+    // The image entrypoint owns the disk root, so the volume must sit one level below it.
+    assert!(!mounts.iter().any(|m| m["target"] == "/backups"));
+    // Nothing else about ClickHouse changed, and MySQL never sees the backup.
+    assert_eq!(mounts.len(), 3);
+    let without = compose_definition(&store, &instance, None, &crate::docker::nonce()?)?;
+    assert_eq!(
+        without["services"]["clickhouse"]["volumes"]
+            .as_array()
+            .context("ClickHouse mounts")?
+            .len(),
+        2
+    );
+    for document in [&with, &without] {
+        assert!(!document["services"]["mysql"]["volumes"]
+            .to_string()
+            .contains(&volume));
+    }
+    // A generation that is not a generation never becomes a volume name.
+    assert!(crate::backup_cache::Cache::backup_volume("../../etc").is_err());
+    assert!(crate::backup_cache::Cache::backup_volume("pair-1-2-3/..").is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
 fn prepare_backups(
     manager: &Manager,
     source: &Instance,

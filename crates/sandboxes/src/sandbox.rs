@@ -25,6 +25,7 @@ pub const CH_IMAGE: &str = "clickhouse/clickhouse-server:26.8.19.9@sha256:3ddc35
 pub const XB_IMAGE: &str = "percona/percona-xtrabackup:8.4@sha256:3b8032f97ba8e5c184803d0b644a893e80a613a9ca7806eb386aa5fb313778ff";
 mod managed;
 pub mod telemetry;
+mod unpack;
 const OWNER_LABEL: &str = "ru.mentormarketplace.sandbox.owner";
 const SESSION_LABEL: &str = "ru.mentormarketplace.sandbox.session";
 const INSTANCE_LABEL: &str = "ru.mentormarketplace.sandbox.instance";
@@ -531,13 +532,14 @@ impl Manager {
         self.store.save(&saved)?;
         let restored = (|| -> Result<()> {
             let manager = self.clone();
-            self.write_config(&instance, Some(&lease.directory.join(FILES[0])))?;
+            self.ensure_space(&instance, lease.pair.records[0].size)?;
+            let source = self.unpack_clickhouse(&instance, &lease)?;
+            self.write_config(&instance, Some(&source))?;
             self.stage("Creating isolated database volumes…");
             self.compose(
                 &instance,
                 &["create", "--pull", "never", "mysql", "clickhouse"],
             )?;
-            self.ensure_space(&instance, lease.pair.records.iter().map(|r| r.size).sum())?;
             let uid = self.run(&self.probe_args(&instance, "-u"), None, "Preflight", SHORT)?;
             let gid = self.run(&self.probe_args(&instance, "-g"), None, "Preflight", SHORT)?;
             let uid = uid
@@ -608,7 +610,7 @@ impl Manager {
             self.follow(&instance);
             self.wait_ready(&instance)?;
             self.stage("Restoring ClickHouse databases…");
-            self.sql(&instance,false,"RESTORE ALL EXCEPT DATABASE system, INFORMATION_SCHEMA, information_schema FROM Disk('backups', 'clickhouse.tar.zst')")?;
+            self.sql(&instance,false,"RESTORE ALL EXCEPT DATABASE system, INFORMATION_SCHEMA, information_schema FROM Disk('backups', 'clickhouse')")?;
             self.stage("Checking restored databases and table reads…");
             instance.tables = self.validate_tables(&instance)?;
             self.stage("Detaching the backup archive…");
@@ -687,6 +689,7 @@ impl Manager {
             .retired
             .retain(|old| self.remove_instance(old).is_err());
         self.store.save(&saved)?;
+        self.prune_backup_sources(Some(&lease.pair.generation))?;
         Ok(())
     }
     fn capture_ports(&self, instance: &mut Instance) -> Result<()> {
@@ -774,7 +777,9 @@ impl Manager {
             script,
         ])
     }
-    fn ensure_space(&self, instance: &Instance, compressed: u64) -> Result<()> {
+    /// The disk must hold the unpacked ClickHouse backup (`unpacked`) on top of a reserve
+    /// for the MySQL data, whose final size is unknown until XtraBackup has expanded it.
+    fn ensure_space(&self, instance: &Instance, unpacked: u64) -> Result<()> {
         self.stage("Checking free space in Docker storage…");
         let output = self.run(
             &self.helper_args(instance, "space", "df -Pk /var/lib/mysql | tail -1"),
@@ -796,8 +801,8 @@ impl Manager {
             ),
         );
         ensure!(
-            available > compressed.saturating_add(2 * 1024 * 1024 * 1024),
-            "Insufficient Docker disk space even for compressed backups and reserve. Expanded data needs additional space."
+            available > unpacked.saturating_add(2 * 1024 * 1024 * 1024),
+            "Insufficient Docker disk space for the unpacked ClickHouse backup and a reserve. Expanded data needs additional space."
         );
         Ok(())
     }
@@ -985,6 +990,8 @@ impl Manager {
         }
         saved = Default::default();
         self.store.save(&saved)?;
+        // Nothing of this project is left, so no unpacked backup of it is needed either.
+        self.prune_backup_sources(None)?;
         self.change(|s| {
             s.active = None;
             s.running = [false; 2];
@@ -995,6 +1002,7 @@ impl Manager {
         self.remove_database_resources(instance)
     }
     fn stop_followers(&self) {
+        self.stop_sampler();
         *self.followed.lock().unwrap() = None;
         let followers: Vec<_> = self.followers.lock().unwrap().drain(..).collect();
         for (cancel, _) in &followers {
@@ -1086,7 +1094,7 @@ impl Manager {
         self.logs.flush();
         Ok(())
     }
-    fn write_config(&self, instance: &Instance, archive: Option<&std::path::Path>) -> Result<()> {
+    fn write_config(&self, instance: &Instance, source: Option<&str>) -> Result<()> {
         let directory = self.store.directory(instance)?;
         fs::create_dir_all(&directory)?;
         #[cfg(unix)]
@@ -1142,7 +1150,7 @@ impl Manager {
             "ch-entry.sh",
             "set -eu\nmkdir -p /backups\nchown clickhouse:clickhouse /backups\ninstall -m 644 /run/sandbox/ch-config.xml /etc/clickhouse-server/config.d/sandbox.xml\ninstall -m 644 /run/sandbox/ch-users.xml /etc/clickhouse-server/users.d/sandbox.xml\ninstall -m 600 -o clickhouse -g clickhouse /run/sandbox/ch-client.xml /tmp/sandbox-client.xml\nexec /entrypoint.sh\n",
         )?;
-        let base = compose_definition(&self.store, instance, archive, &self.session)?;
+        let base = compose_definition(&self.store, instance, source, &self.session)?;
         let compose = base;
 
         service_file(
@@ -1163,7 +1171,7 @@ fn free_port(preferred: u16) -> Result<u16> {
 fn compose_definition(
     store: &Store,
     instance: &Instance,
-    archive: Option<&std::path::Path>,
+    source: Option<&str>,
     session: &str,
 ) -> Result<Value> {
     let directory = store
@@ -1177,8 +1185,9 @@ fn compose_definition(
         bind.clone(),
         json!({"type":"volume","source":"clickhouse-data","target":"/var/lib/clickhouse"}),
     ];
-    if let Some(path) = archive {
-        ch_mounts.push(json!({"type":"bind","source":path.display().to_string().replace('$',"$$"),"target":"/backups/clickhouse.tar.zst","read_only":true}));
+    // A subdirectory of the `backups` disk: its root is chown'ed by the image entrypoint.
+    if let Some(volume) = source {
+        ch_mounts.push(json!({"type":"volume","source":volume,"target":"/backups/clickhouse","read_only":true}));
     }
     let ports = if instance.dynamic_ports {
         [0; 3]

@@ -114,6 +114,16 @@ impl Cache {
         ensure!(owned_name(generation, "pair-"), "Invalid backup generation");
         Ok(self.root.join(generation))
     }
+    /// Name of the Docker volume that holds a generation's unpacked ClickHouse backup.
+    /// Keyed by the generation, so a new backup set never reuses an older unpacked one.
+    pub fn source_volume(&self, generation: &str) -> Result<String> {
+        Self::backup_volume(generation)
+    }
+    /// The same name for a generation that is known to be valid, without a cache.
+    pub fn backup_volume(generation: &str) -> Result<String> {
+        ensure!(owned_name(generation, "pair-"), "Invalid backup generation");
+        Ok(format!("sp-backup-{generation}"))
+    }
     pub fn for_database(database: PathBuf) -> Result<Self> {
         let root = database
             .parent()

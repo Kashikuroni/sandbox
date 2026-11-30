@@ -82,7 +82,33 @@ fn safe_path(bytes: &[u8]) -> Result<String> {
     ensure!(!parts.is_empty(), "Empty archive path");
     Ok(parts.join("/"))
 }
-fn check_tar(reader: &mut impl Read, cancel: &watch::Receiver<bool>) -> Result<()> {
+/// One regular file of a ClickHouse backup: its archive-relative path and content reader.
+/// The reader yields exactly the file's bytes and must be consumed before the next file.
+pub struct BackupFile<'a, 'b, R: Read> {
+    pub path: String,
+    pub reader: &'a mut Counted<'a, 'b, R>,
+}
+/// A tar entry and the number of its bytes the sink has read so far.
+pub struct Counted<'a, 'b, R: Read> {
+    entry: &'a mut tar::Entry<'b, &'b mut R>,
+    read: &'a mut u64,
+}
+impl<R: Read> Read for Counted<'_, '_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.entry.read(buf)?;
+        *self.read += n as u64;
+        Ok(n)
+    }
+}
+/// Walks a ClickHouse backup archive under the verification rules and hands every file
+/// to `sink` as it is read. Nothing reaches `sink` that verification would reject:
+/// only regular files whose paths stay inside the archive. Directories are implied by
+/// the paths of the files they contain, so `sink` creates them.
+pub fn walk_tar<R: Read>(
+    reader: &mut R,
+    cancel: &watch::Receiver<bool>,
+    mut sink: impl FnMut(BackupFile<R>) -> Result<()>,
+) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
     let mut manifest = false;
     let mut metadata = false;
@@ -93,26 +119,35 @@ fn check_tar(reader: &mut impl Read, cancel: &watch::Receiver<bool>) -> Result<(
             continue;
         }
         let name = safe_path(&entry.path_bytes())?;
-        if entry.header().entry_type().is_file() {
-            manifest |= name == ".backup" && entry.size() > 0;
-            metadata |= name.starts_with("metadata/") && entry.size() > 0;
-            let expected = entry.size();
-            ensure!(
-                drain(&mut entry, u64::MAX, None, cancel)? == expected,
-                "Truncated TAR file"
-            );
-        } else {
+        if !entry.header().entry_type().is_file() {
             ensure!(
                 entry.header().entry_type().is_dir(),
                 "Unsupported ClickHouse archive entry"
             );
+            continue;
         }
+        manifest |= name == ".backup" && entry.size() > 0;
+        metadata |= name.starts_with("metadata/") && entry.size() > 0;
+        let expected = entry.size();
+        let mut read = 0;
+        sink(BackupFile {
+            path: name,
+            reader: &mut Counted {
+                entry: &mut entry,
+                read: &mut read,
+            },
+        })?;
+        read += drain(&mut entry, u64::MAX, None, cancel)?;
+        ensure!(read == expected, "Truncated TAR file");
     }
     ensure!(
         manifest && metadata,
         "Archive lacks ClickHouse backup metadata"
     );
     Ok(())
+}
+fn check_tar(reader: &mut impl Read, cancel: &watch::Receiver<bool>) -> Result<()> {
+    walk_tar(reader, cancel, |_| Ok(()))
 }
 fn number<const N: usize>(reader: &mut impl Read) -> Result<[u8; N]> {
     let mut b = [0; N];
@@ -268,6 +303,59 @@ pub(crate) mod fixtures {
     }
     pub fn compress(bytes: &[u8]) -> Vec<u8> {
         zstd::stream::encode_all(bytes, 1).unwrap()
+    }
+    #[test]
+    fn walk_hands_every_file_to_the_sink_with_its_exact_bytes() {
+        let (_, cancel) = watch::channel(false);
+        let mut received: Vec<(String, Vec<u8>)> = Vec::new();
+        let bytes = tar_bytes();
+        walk_tar(&mut &bytes[..], &cancel, |file| {
+            let mut content = Vec::new();
+            file.reader.read_to_end(&mut content)?;
+            received.push((file.path.clone(), content));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            received,
+            vec![
+                (".backup".into(), b"<backup/>".to_vec()),
+                (
+                    "metadata/test/t.sql".into(),
+                    b"CREATE TABLE t (x UInt8) ENGINE=Log".to_vec()
+                ),
+            ]
+        );
+    }
+    #[test]
+    fn walk_refuses_links_and_escaping_paths_before_the_sink_sees_them() {
+        let (_, cancel) = watch::channel(false);
+        let mut tar = tar::Builder::new(Vec::new());
+        let data = b"payload";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        tar.append_data(&mut header, ".backup", &data[..]).unwrap();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_cksum();
+        tar.append_data(&mut header, "data/link.bin", &[][..]).unwrap();
+        let bytes = tar.into_inner().unwrap();
+        let mut seen = 0;
+        let error = walk_tar(&mut &bytes[..], &cancel, |_| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Unsupported ClickHouse archive entry"));
+        assert_eq!(seen, 1, "only the file before the link reaches the sink");
+    }
+    #[test]
+    fn walk_reports_a_file_cut_short_inside_the_archive() {
+        let (_, cancel) = watch::channel(false);
+        let bytes = tar_bytes();
+        let cut = &bytes[..bytes.len() - 600];
+        assert!(walk_tar(&mut &*cut, &cancel, |_| Ok(())).is_err());
     }
     #[test]
     fn complete_archives_are_accepted_and_truncation_or_bad_checksums_rejected() {
