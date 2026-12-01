@@ -207,6 +207,7 @@ impl Render for Select {
             .child(
                 div()
                     .id("select-trigger")
+                    .debug_selector(|| "select-trigger".into())
                     .track_focus(&self.focus)
                     .h(px(28.))
                     .px_2()
@@ -236,6 +237,8 @@ impl Render for Select {
                     |_, _, _, _| {},
                 )
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
             .when(self.open, |d| {
@@ -251,5 +254,97 @@ impl Render for Select {
                     ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // No glob of `gpui`: it would also import the attribute macro `test`,
+    // which `#[gpui::test]` relies on resolving to the built-in one.
+    use super::{OptionItem, Select};
+    use crate::theme::ThemeMode;
+    use gpui::{
+        Bounds, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
+        VisualTestContext,
+    };
+
+    /// Paints the window, as the platform does after every change.
+    fn paint(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear());
+    }
+
+    /// The box of a named element once the window shows the current state.
+    fn shown(cx: &mut VisualTestContext, selector: &'static str) -> Option<Bounds<Pixels>> {
+        paint(cx);
+        cx.debug_bounds(selector)
+    }
+
+    /// Clicks a named element once the window shows the current state.
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = shown(cx, selector)
+            .unwrap_or_else(|| panic!("{selector} is not on screen"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+    }
+
+    /// Presses and releases `key`, as a user does: GPUI clicks a focused element
+    /// when Enter or Space is released, and `simulate_keystrokes` only presses.
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+    }
+
+    /// A window whose select lists three options and starts closed.
+    fn closed(cx: &mut TestAppContext) -> (Entity<Select>, &mut VisualTestContext) {
+        let (select, cx) = cx.add_window_view(|_, cx| Select::new("Choose…", ThemeMode::Dark, cx));
+        select.update(cx, |select, cx| {
+            select.set(
+                ["alpha", "beta", "gamma"]
+                    .into_iter()
+                    .map(|name| OptionItem::new(name, name))
+                    .collect(),
+                String::new(),
+                cx,
+            )
+        });
+        paint(cx);
+        (select, cx)
+    }
+
+    fn is_open(select: &Entity<Select>, cx: &mut VisualTestContext) -> bool {
+        cx.read(|cx| select.read(cx).open)
+    }
+
+    #[gpui::test]
+    async fn a_click_opens_the_menu_and_a_second_one_closes_it(cx: &mut TestAppContext) {
+        let (select, cx) = closed(cx);
+        assert!(!is_open(&select, cx), "The menu starts closed");
+        click(cx, "select-trigger");
+        assert!(is_open(&select, cx), "A click opens the menu");
+        click(cx, "select-trigger");
+        assert!(
+            !is_open(&select, cx),
+            "A second click closes it: the trigger is not outside the menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn enter_and_space_open_the_menu_once_from_a_focused_trigger(cx: &mut TestAppContext) {
+        let (select, cx) = closed(cx);
+        for key in ["enter", "space"] {
+            cx.update(|window, cx| select.read(cx).focus.focus(window));
+            paint(cx);
+            press(cx, key);
+            assert!(
+                is_open(&select, cx),
+                "{key} opens the menu from the trigger, which stays open"
+            );
+            cx.simulate_keystrokes("escape");
+            assert!(!is_open(&select, cx), "Escape closes it");
+        }
     }
 }

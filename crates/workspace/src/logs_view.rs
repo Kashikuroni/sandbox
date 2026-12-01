@@ -307,6 +307,7 @@ impl LogsView {
             .child(
                 div()
                     .id(("log-selector", kind.index()))
+                    .debug_selector(move || format!("log-selector-{}", kind.index()))
                     .w_full()
                     .min_w_0()
                     .track_focus(&self.selector_focus[kind.index()])
@@ -359,6 +360,8 @@ impl LogsView {
                     |_, _, _, _| {},
                 )
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
             .when(open, |el| {
@@ -956,6 +959,7 @@ impl Render for RefreshTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
     #[test]
     fn dates_use_the_selected_zone_and_requested_format() {
         let zone = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
@@ -987,5 +991,56 @@ mod tests {
         assert_eq!(copied.seq, entry.seq);
         assert_eq!(copied.fields, entry.fields);
         Ok(())
+    }
+
+    /// Paints the window, as the platform does after every change.
+    fn paint(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear());
+    }
+
+    /// The box of a named element once the window shows the current state.
+    fn shown(cx: &mut VisualTestContext, selector: &'static str) -> Option<Bounds<Pixels>> {
+        paint(cx);
+        cx.debug_bounds(selector)
+    }
+
+    /// Clicks a named element once the window shows the current state.
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = shown(cx, selector)
+            .unwrap_or_else(|| panic!("{selector} is not on screen"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+    }
+
+    /// A window with the log view over the application's log store, drawn once.
+    fn window(cx: &mut TestAppContext) -> (gpui::Entity<LogsView>, &mut VisualTestContext) {
+        crate::test_support::logs();
+        let (view, cx) = cx.add_window_view(|_, cx| LogsView::new(ThemeMode::Dark, cx));
+        paint(cx);
+        (view, cx)
+    }
+
+    fn open_filter(
+        view: &gpui::Entity<LogsView>,
+        cx: &mut VisualTestContext,
+    ) -> Option<FilterKind> {
+        cx.read(|cx| view.read(cx).open_filter)
+    }
+
+    #[gpui::test]
+    async fn a_click_opens_a_log_filter_and_a_second_one_closes_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (view, cx) = window(cx);
+        assert!(open_filter(&view, cx).is_none(), "The filters start closed");
+        click(cx, "log-selector-0");
+        assert!(
+            open_filter(&view, cx) == Some(FilterKind::Category),
+            "A click opens the category filter"
+        );
+        click(cx, "log-selector-0");
+        assert!(
+            open_filter(&view, cx).is_none(),
+            "A second click closes it: the selector is not outside its own menu"
+        );
     }
 }
