@@ -1186,8 +1186,8 @@ fn compose_definition(
         json!({"type":"volume","source":"clickhouse-data","target":"/var/lib/clickhouse"}),
     ];
     // A subdirectory of the `backups` disk: its root is chown'ed by the image entrypoint.
-    if let Some(volume) = source {
-        ch_mounts.push(json!({"type":"volume","source":volume,"target":"/backups/clickhouse","read_only":true}));
+    if source.is_some() {
+        ch_mounts.push(json!({"type":"volume","source":unpack::COMPOSE_BACKUP,"target":"/backups/clickhouse","read_only":true}));
     }
     let ports = if instance.dynamic_ports {
         [0; 3]
@@ -1198,6 +1198,12 @@ fn compose_definition(
         "mysql":{"image":MYSQL_IMAGE,"container_name":store.container(instance,"mysql"),"user":"0:0","entrypoint":["/bin/bash","/run/sandbox/mysql-entry.sh"],"restart":"no","labels":labels,"mem_limit":"2g","stop_grace_period":"20s","ports":[format!("127.0.0.1:{}:3306",ports[0])],"volumes":[bind,{"type":"volume","source":"mysql-data","target":"/var/lib/mysql"}],"logging":{"driver":"json-file","options":{"max-size":"10m","max-file":"3"}}},
         "clickhouse":{"image":CH_IMAGE,"container_name":store.container(instance,"clickhouse"),"user":"0:0","entrypoint":["/bin/bash","/run/sandbox/ch-entry.sh"],"restart":"no","labels":labels,"mem_limit":"3g","stop_grace_period":"20s","ports":[format!("127.0.0.1:{}:8123",ports[1]),format!("127.0.0.1:{}:9000",ports[2])],"volumes":ch_mounts,"logging":{"driver":"json-file","options":{"max-size":"10m","max-file":"3"}}}
     },"volumes":{"mysql-data":{"name":store.volume(instance,0),"labels":labels},"clickhouse-data":{"name":store.volume(instance,1),"labels":labels}},"networks":{"default":{"labels":labels}}});
+    // The unpacked backup is this installation's volume, not the project's: Compose mounts
+    // it as it is and neither creates nor labels nor removes it. A source that is not
+    // declared here makes Compose reject the whole project.
+    if let Some(volume) = source {
+        document["volumes"][unpack::COMPOSE_BACKUP] = json!({"external":true,"name":volume});
+    }
     if !instance.dynamic_ports
         && let Some(endpoint) = store.load()?.endpoint
     {

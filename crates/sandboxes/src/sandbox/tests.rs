@@ -140,18 +140,32 @@ fn compose_mounts_the_backup_volume_read_only_under_the_backups_disk() -> Result
     let mounts = with["services"]["clickhouse"]["volumes"]
         .as_array()
         .context("ClickHouse mounts")?;
+    // The volume is the app's, not the project's: Compose mounts it as it is. Left
+    // undeclared, the mount makes Compose reject the whole project.
+    assert_eq!(
+        with["volumes"][unpack::COMPOSE_BACKUP],
+        json!({"external":true,"name":volume})
+    );
     let source = mounts
         .iter()
         .find(|m| m["target"] == "/backups/clickhouse")
         .context("backup volume is not mounted")?;
     assert_eq!(source["type"], "volume");
-    assert_eq!(source["source"], volume);
+    assert_eq!(
+        source["source"],
+        unpack::COMPOSE_BACKUP,
+        "the mount refers to the declared volume"
+    );
     assert_eq!(source["read_only"], true);
     // The image entrypoint owns the disk root, so the volume must sit one level below it.
     assert!(!mounts.iter().any(|m| m["target"] == "/backups"));
     // Nothing else about ClickHouse changed, and MySQL never sees the backup.
     assert_eq!(mounts.len(), 3);
     let without = compose_definition(&store, &instance, None, &crate::docker::nonce()?)?;
+    assert!(
+        without["volumes"].get(unpack::COMPOSE_BACKUP).is_none(),
+        "a restore that reads no backup declares none"
+    );
     assert_eq!(
         without["services"]["clickhouse"]["volumes"]
             .as_array()

@@ -11,6 +11,8 @@ const COMPLETE: &str = ".unpacked";
 /// a backup outlives the sandbox restored from it, so they are found by owner and role.
 const ROLE: &str = "ru.mentormarketplace.sandbox.role";
 const SOURCE_ROLE: &str = "backup_source";
+/// How the database Compose refers to the unpacked backup it mounts.
+pub(super) const COMPOSE_BACKUP: &str = "backup";
 
 impl Manager {
     /// Name of the volume holding `lease`'s unpacked ClickHouse backup, filling it first.
