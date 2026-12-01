@@ -772,7 +772,6 @@ fn button(
     action: impl Fn(&mut SandboxesView, &mut Window, &mut Context<SandboxesView>) + 'static,
 ) -> gpui::Stateful<Div> {
     let action = std::rc::Rc::new(action);
-    let key = action.clone();
     div()
         .id(id)
         .flex()
@@ -802,13 +801,5 @@ fn button(
                 action(view, window, cx);
             }
         }))
-        .on_key_down(
-            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                if enabled && matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    key(view, window, cx);
-                    cx.stop_propagation();
-                }
-            }),
-        )
         .child(label.to_owned())
 }

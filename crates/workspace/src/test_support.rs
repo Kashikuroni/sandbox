@@ -1,5 +1,19 @@
 //! What the tests of the crate share.
+use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, VisualTestContext};
 use sandbox_settings::settings::Settings;
+
+/// Presses and releases `key`, as a user does.
+///
+/// The release matters: GPUI clicks a focused element when Enter or Space is released, and
+/// `simulate_keystrokes` only presses keys.
+pub(crate) fn press(cx: &mut VisualTestContext, key: &str) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+}
 
 /// Sets up the application's log store, which the application sets up once per process.
 ///

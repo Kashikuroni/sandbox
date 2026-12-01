@@ -513,7 +513,6 @@ impl LogsView {
                     let selected = match event.keystroke.key.as_str() {
                         "left" | "home" => 0,
                         "right" | "end" => 1,
-                        "enter" | "space" => index,
                         _ => return,
                     };
                     view.source_focus[selected].focus(window);
@@ -747,7 +746,6 @@ fn button(
     action: impl Fn(&mut LogsView, &mut Window, &mut Context<LogsView>) + 'static,
 ) -> Stateful<Div> {
     let action = std::rc::Rc::new(action);
-    let key_action = action.clone();
     div()
         .id(id)
         .tab_index(0)
@@ -768,14 +766,6 @@ fn button(
         .focus(|el| el.border_color(rgb(palette.border_focused)))
         .cursor_pointer()
         .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
-        .on_key_down(
-            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    key_action(view, window, cx);
-                    cx.stop_propagation();
-                }
-            }),
-        )
         .child(label.to_owned())
 }
 impl Render for LogsView {
@@ -1041,6 +1031,26 @@ mod tests {
         assert!(
             open_filter(&view, cx).is_none(),
             "A second click closes it: the selector is not outside its own menu"
+        );
+    }
+
+    fn requests(view: &gpui::Entity<LogsView>, cx: &mut VisualTestContext) -> u64 {
+        cx.read(|cx| view.read(cx).request)
+    }
+
+    #[gpui::test]
+    async fn enter_switches_to_the_history_tab_once(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (view, cx) = window(cx);
+        cx.update(|window, cx| view.read(cx).source_focus[1].focus(window));
+        paint(cx);
+        // One switch retires the requests of the old source and reads the first page.
+        let before = requests(&view, cx);
+        crate::test_support::press(cx, "enter");
+        assert_eq!(requests(&view, cx) - before, 2, "Enter switches once");
+        assert!(
+            cx.read(|cx| view.read(cx).source) == Source::History,
+            "and lands on History"
         );
     }
 }

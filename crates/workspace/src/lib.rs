@@ -857,17 +857,6 @@ impl Workspace {
                                 tracing::debug!(target:"app::ui",section=section.label(),"Section opened");
                                 cx.notify();
                             }))
-                            .on_key_down(cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.active_section = section;
-                                        this.sandbox.update(cx, |sandbox, cx| sandbox.show_processes(section == Section::Processes, cx));
-                                        tracing::debug!(target:"app::ui",section=section.label(),"Section opened");
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
                             .child(section.icon().render(if selected {
                                 palette.icon
                             } else {
@@ -1028,12 +1017,6 @@ impl Render for Workspace {
                             .cursor_pointer()
                             .hover(|el| el.bg(rgb(palette.element_hover)))
                             .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.open_settings(cx);
-                                    cx.stop_propagation();
-                                }
-                            }))
                             .child(Icon::Settings.render(palette.icon).size(px(14.))),
                     ),
             )
@@ -1166,6 +1149,7 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("toggle-logs")
+                            .debug_selector(|| "toggle-logs".into())
                             .tab_index(30)
                             .flex()
                             .items_center()
@@ -1176,12 +1160,6 @@ impl Render for Workspace {
                             .when(self.logs_open, |el| el.bg(rgb(palette.element_selected)))
                             .hover(|el| el.bg(rgb(palette.element_hover)))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_logs(cx)))
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.toggle_logs(cx);
-                                    cx.stop_propagation();
-                                }
-                            }))
                             .child(Icon::Debug.render(palette.icon).size(px(14.))),
                     ),
             )
@@ -1205,7 +1183,6 @@ fn text_button(
     action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) -> gpui::Stateful<Div> {
     let action = std::rc::Rc::new(action);
-    let keyboard = action.clone();
     div()
         .id(id)
         .tab_index(0)
@@ -1221,14 +1198,6 @@ fn text_button(
         .hover(|button| button.bg(rgb(p.element_hover)))
         .focus(|button| button.border_color(rgb(p.border_focused)))
         .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
-        .on_key_down(
-            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    keyboard(view, window, cx);
-                    cx.stop_propagation();
-                }
-            }),
-        )
         .child(label.to_owned())
 }
 
@@ -1575,6 +1544,28 @@ mod tests {
             "Tab closes the menu instead of leaving it open without the focus"
         );
         assert_eq!(selected(&workspace, cx), "alpha", "and chooses nothing");
+        cx.update(|_, _| drop(workspace));
+        started.finish();
+    }
+
+    #[gpui::test]
+    async fn enter_and_space_toggle_the_logs_once(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        logs();
+        let started = application("toggle-logs").unwrap();
+        let (workspace, cx) = workspace(cx, &started);
+        let open = |cx: &mut VisualTestContext| cx.read(|cx| workspace.read(cx).logs_open);
+        click(cx, "toggle-logs");
+        assert!(
+            open(cx),
+            "A click opens the logs and leaves the button focused"
+        );
+        for key in ["enter", "space"] {
+            crate::test_support::press(cx, key);
+            assert!(!open(cx), "{key} toggles the logs once");
+            crate::test_support::press(cx, key);
+            assert!(open(cx), "and once back");
+        }
         cx.update(|_, _| drop(workspace));
         started.finish();
     }

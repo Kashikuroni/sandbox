@@ -676,7 +676,6 @@ fn button(
     action: impl Fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) -> Stateful<Div> {
     let action = std::rc::Rc::new(action);
-    let keyboard = action.clone();
     div()
         .id(id)
         .tab_index(0)
@@ -690,14 +689,6 @@ fn button(
         .hover(|el| el.bg(rgb(palette.element_hover)))
         .focus(|el| el.border_color(rgb(palette.border_focused)))
         .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
-        .on_key_down(
-            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    keyboard(view, window, cx);
-                    cx.stop_propagation();
-                }
-            }),
-        )
         .child(label)
 }
 

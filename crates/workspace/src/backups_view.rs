@@ -871,7 +871,6 @@ fn control(
     action: impl Fn(&mut BackupsView, &mut Window, &mut Context<BackupsView>) + 'static,
 ) -> gpui::Stateful<Div> {
     let action = std::rc::Rc::new(action);
-    let key_action = action.clone();
     div()
         .id(id)
         .flex()
@@ -902,14 +901,6 @@ fn control(
                 action(view, window, cx);
             }
         }))
-        .on_key_down(
-            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                if enabled && matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    key_action(view, window, cx);
-                    cx.stop_propagation();
-                }
-            }),
-        )
         .child(label.to_owned())
 }
 
