@@ -20,6 +20,8 @@ use gpui::{
 };
 
 mod backups_view;
+#[cfg(test)]
+mod test_support;
 use icons::{Assets, Icon};
 use sandbox_core::{Project, StorageConfig, normalize_prefix, valid_project_id};
 use settings::{Settings, SettingsModel};
@@ -1343,6 +1345,7 @@ mod tests {
     // No glob of `gpui`: it would also import the attribute macro `test`,
     // which `#[gpui::test]` relies on resolving to the built-in one.
     use super::{SELECTED_PROJECT, Workspace};
+    use crate::test_support::logs;
     use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, px};
     use sandbox_core::Project;
     use sandbox_runtime::Runtime;
@@ -1380,18 +1383,6 @@ mod tests {
             application,
             executor,
         })
-    }
-
-    /// The log view reads the application's log store, which the application
-    /// sets up once per process. The tests keep their own panic reporting.
-    fn logs() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let report = std::panic::take_hook();
-            let settings = Settings::default();
-            crate::logging::init(None, settings.current_log_limit, settings.logging);
-            std::panic::set_hook(report);
-        });
     }
 
     impl Started {
