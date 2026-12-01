@@ -13,6 +13,9 @@ const ROLE: &str = "ru.mentormarketplace.sandbox.role";
 const SOURCE_ROLE: &str = "backup_source";
 /// How the database Compose refers to the unpacked backup it mounts.
 pub(super) const COMPOSE_BACKUP: &str = "backup";
+fn source_labels(owner: &str) -> Value {
+    json!({OWNER_LABEL:owner,ROLE:SOURCE_ROLE})
+}
 
 impl Manager {
     /// Name of the volume holding `lease`'s unpacked ClickHouse backup, filling it first.
@@ -24,6 +27,10 @@ impl Manager {
         lease: &BackupLease,
     ) -> Result<String> {
         let volume = self.store.cache()?.source_volume(&lease.pair.generation)?;
+        // Both helpers mount the volume by name, so it is this installation's before the
+        // first of them runs: one that Docker created for a helper carries no labels and
+        // is never pruned.
+        self.ensure_volume(&volume, &source_labels(&self.store.owner))?;
         let complete = self
             .docker()?
             .output(&self.unpack_args(instance, &volume, true), SHORT);
@@ -35,18 +42,6 @@ impl Manager {
             return Ok(volume);
         }
         self.stage("Unpacking ClickHouse backup…");
-        self.docker()?.output(
-            &strings(&[
-                "volume",
-                "create",
-                &volume,
-                "--label",
-                &format!("{OWNER_LABEL}={}", self.store.owner),
-                "--label",
-                &format!("{ROLE}={SOURCE_ROLE}"),
-            ]),
-            SHORT,
-        )?;
         let compressed = lease.pair.records[0].size;
         self.change(|s| {
             s.progress_detail = Some(telemetry::RestoreProgress {
@@ -70,7 +65,9 @@ impl Manager {
     }
     /// A one-off helper bound to the backup volume. With `check` it only tests that the
     /// volume holds a complete unpacking; otherwise it writes the decoded tar from stdin.
-    /// It mounts the backup volume, not the MySQL one the restore helpers work on.
+    /// It mounts the backup volume, not the MySQL one the restore helpers work on. The volume
+    /// is this installation's already (`ensure_volume`): mounted by name, a missing one would
+    /// be created by Docker without labels.
     /// The marker is written last and must be non-empty: an interrupted unpack leaves no
     /// marker, so the volume is unpacked again instead of restored from.
     fn unpack_args(&self, instance: &Instance, volume: &str, check: bool) -> Vec<String> {

@@ -34,6 +34,20 @@ impl Manager {
         )?;
         Ok(serde_json::from_str(&raw)?)
     }
+    /// Makes sure `name` is a volume of this installation before anything mounts it: a helper
+    /// mounting a missing volume by name makes Docker create it without labels, and such a
+    /// volume is never treated as ours. `docker volume create` leaves an existing volume as it
+    /// is, so a volume of that name without the labels is reported instead of used.
+    pub(super) fn ensure_volume(&self, name: &str, labels: &Value) -> Result<()> {
+        self.docker()?
+            .output(&volume_create_args(name, labels)?, SHORT)?;
+        let value = self.inspect("volume", name)?;
+        ensure!(
+            carries_labels(&value, labels),
+            "Volume {name} exists without this installation's labels; it was kept. Remove it and try again."
+        );
+        Ok(())
+    }
     pub(super) fn inventory(&self, kind: &str) -> Result<Vec<String>> {
         let args = if kind == "container" {
             strings(&["ps", "-a", "--format", "{{.Names}}"])
@@ -415,6 +429,27 @@ fn backup_source(instance: &Instance) -> Result<String> {
             .context("Sandbox has no backup set")?,
     )
 }
+/// `docker volume create` for `name`, with every label of `labels` (an object) passed as
+/// its own argument.
+fn volume_create_args(name: &str, labels: &Value) -> Result<Vec<String>> {
+    let mut args = strings(&["volume", "create", name]);
+    for (key, value) in labels.as_object().context("Volume labels are missing")? {
+        args.extend(strings(&[
+            "--label",
+            &format!("{key}={}", value.as_str().context("Invalid volume label")?),
+        ]));
+    }
+    Ok(args)
+}
+/// Whether an inspected resource carries every label of `labels`. A resource without labels
+/// carries none of them.
+fn carries_labels(inspected: &Value, labels: &Value) -> bool {
+    labels.as_object().is_some_and(|required| {
+        required
+            .iter()
+            .all(|(key, value)| inspected["Labels"][key] == *value)
+    })
+}
 /// A restore helper is one of ours by labels and image, and mounts the one volume its job
 /// needs at the place it needs it. The volume is always named: a helper mounting anything
 /// else under our labels is not ours to remove.
@@ -471,5 +506,43 @@ mod tests {
         v["Labels"]["ru.mentormarketplace.sandbox.role"] = json!("managed_database");
         v["Mounts"][0]["Name"] = json!("other");
         assert!(!database_container(&v, "o", "g", "mysql", "v"));
+    }
+    #[test]
+    fn a_volume_is_ours_only_with_every_label() {
+        let labels = json!({OWNER_LABEL:"o",INSTANCE_LABEL:"g","ru.mentormarketplace.sandbox.role":"managed_database"});
+        let inspected = |labels: Value| json!({"Name":"sp-o-g-mysql-data","Labels":labels});
+        assert!(carries_labels(&inspected(labels.clone()), &labels));
+        // Docker creates a volume for a helper mount without any labels.
+        assert!(!carries_labels(&inspected(Value::Null), &labels));
+        assert!(!carries_labels(&inspected(json!({})), &labels));
+        // One label of another installation or sandbox is enough to keep it.
+        let mut foreign = labels.clone();
+        foreign[INSTANCE_LABEL] = json!("other");
+        assert!(!carries_labels(&inspected(foreign), &labels));
+        let mut partial = labels.clone();
+        partial.as_object_mut().unwrap().remove(OWNER_LABEL);
+        assert!(!carries_labels(&inspected(partial), &labels));
+    }
+    #[test]
+    fn volume_create_passes_each_label_as_its_own_argument() -> Result<()> {
+        let labels = json!({OWNER_LABEL:"o",INSTANCE_LABEL:"g"});
+        let mut args = volume_create_args("sp-o-g-mysql-data", &labels)?;
+        assert_eq!(
+            args.drain(..3).collect::<Vec<_>>(),
+            strings(&["volume", "create", "sp-o-g-mysql-data"])
+        );
+        let mut expected = strings(&[
+            "--label",
+            &format!("{OWNER_LABEL}=o"),
+            "--label",
+            &format!("{INSTANCE_LABEL}=g"),
+        ]);
+        args.sort();
+        expected.sort();
+        assert_eq!(args, expected);
+        // Labels are values, not text: a label that is not a string is refused.
+        assert!(volume_create_args("sp-o-g-mysql-data", &json!(["o"])).is_err());
+        assert!(volume_create_args("sp-o-g-mysql-data", &json!({OWNER_LABEL:1})).is_err());
+        Ok(())
     }
 }

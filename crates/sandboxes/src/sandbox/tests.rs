@@ -387,6 +387,23 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
             .trim(),
         "6"
     );
+    // Helpers mount these volumes by name before Compose sees them, so they are this
+    // installation's from their first byte: Docker would create a missing one unlabelled,
+    // and an unlabelled volume is neither cleaned up nor accepted by the next refresh.
+    let labels = |volume: &str| -> Result<Value> {
+        let output = manager.docker()?.output(
+            &strings(&["volume", "inspect", "--format", "{{json .Labels}}", volume]),
+            SHORT,
+        )?;
+        Ok(serde_json::from_str(&output)?)
+    };
+    let data = labels(&manager.store.volume(&restored, 0))?;
+    assert_eq!(data[OWNER_LABEL], manager.store.owner);
+    assert_eq!(data[INSTANCE_LABEL], restored.id);
+    let backup = Cache::backup_volume(generation)?;
+    let unpacked = labels(&backup)?;
+    assert_eq!(unpacked[OWNER_LABEL], manager.store.owner);
+    assert_eq!(unpacked["ru.mentormarketplace.sandbox.role"], "backup_source");
     manager.stop()?;
     manager.start()?;
     assert_eq!(
@@ -458,6 +475,15 @@ fn docker_restores_both_databases_preserves_old_on_failure_and_restarts() -> Res
     manager.cancel.store(false, Ordering::Release);
     manager.delete()?;
     assert!(manager.store.load()?.active.is_none());
+    // The unpacked backup outlives the sandbox, not the project.
+    assert!(
+        !manager
+            .docker()?
+            .output(&strings(&["volume", "ls", "--format", "{{.Name}}"]), SHORT)?
+            .lines()
+            .any(|n| n == backup),
+        "the labelled backup volume is pruned with the databases"
+    );
     assert!(
         !manager
             .docker()?

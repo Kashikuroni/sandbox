@@ -779,8 +779,14 @@ impl Manager {
     }
     /// The disk must hold the unpacked ClickHouse backup (`unpacked`) on top of a reserve
     /// for the MySQL data, whose final size is unknown until XtraBackup has expanded it.
+    /// This is the first helper to mount the MySQL data volume, so the volume is created
+    /// here, with its labels: Compose only reuses it later.
     fn ensure_space(&self, instance: &Instance, unpacked: u64) -> Result<()> {
         self.stage("Checking free space in Docker storage…");
+        self.ensure_volume(
+            &self.store.volume(instance, 0),
+            &resource_labels(&self.store, instance, &self.session),
+        )?;
         let output = self.run(
             &self.helper_args(instance, "space", "df -Pk /var/lib/mysql | tail -1"),
             None,
@@ -1179,7 +1185,7 @@ fn compose_definition(
         .display()
         .to_string()
         .replace('$', "$$");
-    let labels = json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session,"ru.mentormarketplace.sandbox.role":"managed_database"});
+    let labels = resource_labels(store, instance, session);
     let bind = json!({"type":"bind","source":directory,"target":"/run/sandbox","read_only":true});
     let mut ch_mounts = vec![
         bind.clone(),
@@ -1216,6 +1222,10 @@ fn compose_definition(
         }
     }
     Ok(document)
+}
+/// The labels that make a container, volume or network of a sandbox this installation's.
+fn resource_labels(store: &Store, instance: &Instance, session: &str) -> Value {
+    json!({OWNER_LABEL:store.owner,INSTANCE_LABEL:instance.id,SESSION_LABEL:session,"ru.mentormarketplace.sandbox.role":"managed_database"})
 }
 struct CountedReader {
     inner: zstd::stream::read::Decoder<'static, std::io::BufReader<CountedFile>>,
