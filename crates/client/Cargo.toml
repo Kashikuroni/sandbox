@@ -1,0 +1,11 @@
+[package]
+name = "sandbox_client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandbox_protocol.workspace = true
+
+[features]
+test-support = []

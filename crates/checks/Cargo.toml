@@ -1,0 +1,9 @@
+[package]
+name = "sandbox_checks"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandbox_core.workspace = true
+serde.workspace = true

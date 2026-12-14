@@ -1,0 +1,23 @@
+[package]
+name = "sandbox_daemon"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sandboxd"
+path = "src/main.rs"
+
+[features]
+test-support = []
+
+[dependencies]
+sandbox_core.workspace = true
+sandbox_checks.workspace = true
+sandbox_protocol.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+sandbox_client = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
