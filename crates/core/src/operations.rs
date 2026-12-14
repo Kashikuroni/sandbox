@@ -21,40 +21,7 @@ pub enum Status {
     Cancelled,
     Failed(String),
 }
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(try_from = "String", into = "String")]
-pub struct OperationId(String);
-impl TryFrom<String> for OperationId {
-    type Error = String;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.is_empty()
-            || value.len() > 128
-            || !value
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
-            return Err("Invalid OperationId".to_string());
-        }
-        Ok(Self(value))
-    }
-}
-impl From<OperationId> for String {
-    fn from(value: OperationId) -> Self {
-        value.0
-    }
-}
-impl OperationId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-impl std::fmt::Display for OperationId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
+crate::identifiers::identifier!(OperationId);
 
 pub struct Operation {
     pub id: OperationId,
