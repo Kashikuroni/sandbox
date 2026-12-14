@@ -1,3 +1,6 @@
+mod manager;
+pub use manager::TestTaskManager;
+
 use crate::contracts::{Cancellation, Executor, ProcessOutput, ProcessResult, ProcessSpec};
 use std::io;
 

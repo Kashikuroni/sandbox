@@ -2,13 +2,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-macro_rules! identifier {
-    ($name:ident) => {
-        #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-        #[serde(transparent)]
-        pub struct $name(pub String);
-    };
-}
+use crate::identifiers::identifier;
+use std::collections::BTreeMap;
+
+identifier!(RequestId);
 identifier!(TaskId);
 identifier!(RunId);
 identifier!(AttemptId);
@@ -39,6 +36,9 @@ pub enum TaskState {
     Finished { result: TaskOutcome },
 }
 
+/// The aggregate uses the same lifecycle and terminal reasons as an individual task.
+pub type RunState = TaskState;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProgress {
     pub completed: u64,
@@ -49,6 +49,9 @@ pub struct TaskProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSnapshot {
     pub id: TaskId,
+    pub name: String,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
     pub state: TaskState,
     pub progress: Option<TaskProgress>,
 }
@@ -73,6 +76,68 @@ pub struct ExecutionPlan {
     pub tasks: Vec<TaskSpec>,
 }
 
+/// Keep operations outside the scheduling graph. IDs are local to this attempt.
+pub struct BoundPlan<T> {
+    plan: ExecutionPlan,
+    operations: BTreeMap<TaskId, T>,
+}
+
+impl<T> BoundPlan<T> {
+    pub fn new(
+        attempt: Attempt,
+        entries: impl IntoIterator<Item = (TaskSpec, T)>,
+    ) -> Result<Self, TaskError> {
+        let mut tasks = Vec::new();
+        let mut operations = BTreeMap::new();
+        for (task, operation) in entries {
+            if operations.insert(task.id.clone(), operation).is_some() {
+                return Err(TaskError::Invalid(format!("Duplicate task {}", task.id)));
+            }
+            tasks.push(task);
+        }
+        for task in &tasks {
+            for dependency in &task.dependencies {
+                if !operations.contains_key(dependency) {
+                    return Err(TaskError::Invalid(format!(
+                        "Unknown dependency {dependency}"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            plan: ExecutionPlan { attempt, tasks },
+            operations,
+        })
+    }
+
+    pub fn graph(&self) -> &ExecutionPlan {
+        &self.plan
+    }
+
+    pub fn resolve(&self, attempt: &Attempt, id: &TaskId) -> Result<&T, TaskError> {
+        if attempt != &self.plan.attempt {
+            return Err(TaskError::NotFound);
+        }
+        self.operations.get(id).ok_or(TaskError::NotFound)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskError {
+    Invalid(String),
+    NotFound,
+    Conflict(String),
+    Unavailable,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
 /// Public reproduction command. Never include resolved secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
@@ -90,7 +155,36 @@ pub struct Location {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Code,
+    Environment,
+    Infrastructure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comparison {
+    pub expected: String,
+    pub actual: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
+    pub severity: Severity,
+    pub category: Category,
+    pub source: String,
+    pub test_id: Option<String>,
+    pub comparison: Option<Comparison>,
+    pub related_locations: Vec<Location>,
+    pub fingerprint: Option<String>,
     pub message: String,
     pub code: Option<String>,
     pub location: Option<Location>,
