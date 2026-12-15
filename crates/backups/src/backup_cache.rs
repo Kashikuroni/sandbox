@@ -431,14 +431,9 @@ pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> 
     let cache = Cache::for_project(database.to_path_buf(), project)?;
     let earlier = Cache::for_root(database.to_path_buf(), folder.clone());
     let (recorded, pair) = cache.recorded(&project.id)?;
-    let previous = pair
-        .as_ref()
-        .map(|pair| folder.join(&pair.generation))
-        .filter(|path| path.is_dir());
-    let used_as_root = recorded == earlier.root_key()
-        || previous.is_some()
-        || left.update_lock
-        || !left.pending.is_empty();
+    // Only a valid manifest can establish that this project used the folder
+    // as its backup root. Other tools can create files with the same names.
+    let used_as_root = pair.is_some() && recorded == earlier.root_key();
     // A set the app keeps in the folder is its own: earlier versions left it
     // open and closed the folder instead.
     let close_set = || -> Result<()> {
@@ -461,15 +456,15 @@ pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> 
             let exists = |path: &Path| {
                 fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
             };
-            let relocated = if let Some(previous) = previous.as_ref().filter(|_| !exists(&current))
-            {
+            let previous = folder.join(&pair.generation);
+            let relocated = if exists(&previous) && !exists(&current) {
                 fs::create_dir_all(&cache.root).with_context(|| {
                     format!(
                         "Could not create the backups folder {}",
                         cache.root.display()
                     )
                 })?;
-                fs::rename(previous, &current).with_context(|| {
+                fs::rename(&previous, &current).with_context(|| {
                     format!(
                         "Could not move the backup set {} into the backups folder",
                         pair.generation
@@ -479,7 +474,7 @@ pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> 
                 true
             } else {
                 // Moved by an interrupted run; the manifest still has to follow.
-                previous.is_none() && exists(&current)
+                !exists(&previous) && exists(&current)
             };
             if relocated {
                 cache.store_pair(&project.id, pair)?;
@@ -501,16 +496,14 @@ pub fn migrate_project_folder(database: &Path, project: &Project) -> Result<()> 
     Ok(())
 }
 
-/// Files that only this app creates and that only earlier versions kept in a
-/// project folder's root. `None` when the folder cannot be read.
+/// Candidates for cleanup in a confirmed legacy root.
+/// `None` when the folder cannot be read.
 struct Leftovers {
-    update_lock: bool,
     locks: Vec<PathBuf>,
     pending: Vec<PathBuf>,
 }
 fn leftover_files(folder: &Path) -> Option<Leftovers> {
     let mut left = Leftovers {
-        update_lock: false,
         locks: Vec::new(),
         pending: Vec::new(),
     };
@@ -525,7 +518,6 @@ fn leftover_files(folder: &Path) -> Option<Leftovers> {
         if kind.is_dir() && owned_name(&name.to_string_lossy(), ".pending-") {
             left.pending.push(path);
         } else if kind.is_file() && matches!(name.to_str(), Some(".lock" | ".update.lock")) {
-            left.update_lock |= name == ".update.lock";
             left.locks.push(path);
         }
     }
@@ -2087,6 +2079,18 @@ mod tests {
         assert!(foreign.join(".lock").is_file());
         assert!(!foreign.join(".update.lock").exists());
         assert!(!foreign.join("backups").exists());
+        assert_eq!(mode(&foreign)?, 0o700);
+        let pending = foreign.join(".pending-1-2-3");
+        fs::create_dir(&pending)?;
+        fs::write(pending.join("data"), "user data")?;
+        fs::write(foreign.join(".update.lock"), "other tool")?;
+        migrate_project_folder(&cache.database, &folder_project(&foreign))?;
+        assert_eq!(fs::read_to_string(pending.join("data"))?, "user data");
+        assert_eq!(
+            fs::read_to_string(foreign.join(".update.lock"))?,
+            "other tool"
+        );
+        assert!(foreign.join(".lock").is_file());
         assert_eq!(mode(&foreign)?, 0o700);
         // A project created with the current layout keeps its folder as it is.
         let current = base.join("current");
