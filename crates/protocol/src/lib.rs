@@ -1,4 +1,4 @@
-//! Wire data only. Transport and framing belong to the IPC implementation.
+//! Wire messages and framing shared by IPC peers.
 use sandbox_core::tasks::TaskError;
 pub use sandbox_core::tasks::{
     Attempt, AttemptId, Category, CommandSpec, Comparison, Diagnostic, Location, OutputStream,
@@ -7,6 +7,8 @@ pub use sandbox_core::tasks::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+pub mod framing;
 
 pub const VERSION: ProtocolVersion = ProtocolVersion(1);
 
