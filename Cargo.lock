@@ -5605,9 +5605,11 @@ name = "sandbox_daemon"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rusqlite",
  "sandbox_checks",
  "sandbox_client",
  "sandbox_core",
+ "sandbox_platform",
  "sandbox_protocol",
  "serde",
  "serde_json",
