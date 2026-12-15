@@ -63,6 +63,7 @@ pub trait TaskManager: Send + Sync {
         task: &TaskId,
         progress: TaskProgress,
     ) -> Result<(), TaskError>;
+    /// Once cancellation is accepted, a late worker result cannot replace it.
     fn finish(
         &self,
         attempt: &Attempt,

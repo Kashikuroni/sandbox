@@ -145,6 +145,11 @@ impl TaskManager for TestTaskManager {
             if matches!(f.snapshot.state, TaskState::Finished { .. }) {
                 return Err(TaskError::Conflict("Already finished".into()));
             }
+            let result = if f.snapshot.state == TaskState::Cancelling {
+                TaskOutcome::Cancelled
+            } else {
+                result
+            };
             f.set_state(TaskState::Finished { result });
             Ok(f.snapshot.state.clone())
         })

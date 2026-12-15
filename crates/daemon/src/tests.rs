@@ -381,6 +381,39 @@ fn remaining_commands_and_replies_round_trip() {
 }
 
 #[test]
+fn accepted_cancellation_wins_over_a_late_worker_result() {
+    let run = attempt("cancel-race");
+    let ctx = context("/example", Selection::Full);
+    let plan = plan(run.clone(), &ctx);
+    let id = &plan.graph().tasks[0].id;
+    for (outcome, cancel_first) in [
+        (TaskOutcome::Succeeded, true),
+        (TaskOutcome::Failed("exit 1".into()), true),
+        (TaskOutcome::Succeeded, false),
+    ] {
+        let manager = TestTaskManager::default();
+        manager
+            .submit(plan.graph().clone(), metadata(ctx.clone()))
+            .unwrap();
+        let cancel = manager.start(&run, id).unwrap();
+        let expected = if cancel_first {
+            manager.cancel(&run).unwrap();
+            assert!(*cancel.borrow());
+            assert_eq!(manager.snapshot(&run).unwrap().state, RunState::Cancelling);
+            TaskOutcome::Cancelled
+        } else {
+            outcome.clone()
+        };
+        let terminal = RunState::Finished { result: expected };
+        assert_eq!(manager.finish(&run, id, outcome).unwrap(), terminal);
+        manager.cancel(&run).unwrap();
+        let snapshot = manager.snapshot(&run).unwrap();
+        assert_eq!(snapshot.state, terminal);
+        assert_eq!(snapshot.tasks[0].state, terminal);
+    }
+}
+
+#[test]
 fn identifiers_reject_invalid_wire_data() {
     for value in ["", "../file", "a b", &"x".repeat(129)] {
         let json = serde_json::to_string(value).unwrap();
