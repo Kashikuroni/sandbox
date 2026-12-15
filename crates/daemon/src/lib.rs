@@ -6,6 +6,8 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod scheduler;
 
+pub mod tasks;
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
