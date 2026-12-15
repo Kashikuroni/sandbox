@@ -200,9 +200,10 @@ fn cancellation_checkpoint_and_race() {
         }
     ));
     assert!(*signal.borrow_and_update());
-    assert!(r
-        .finish(&p.attempt, &task("a"), TaskOutcome::Succeeded)
-        .is_err());
+    assert!(
+        r.finish(&p.attempt, &task("a"), TaskOutcome::Succeeded)
+            .is_err()
+    );
 }
 
 #[test]
@@ -315,10 +316,12 @@ fn events_follow_durable_checkpoints() {
     )
     .unwrap();
     let published = events.0.lock().unwrap();
-    assert!(published
-        .iter()
-        .enumerate()
-        .all(|(i, e)| e.sequence.0 == i as u64 + 1));
+    assert!(
+        published
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.sequence.0 == i as u64 + 1)
+    );
     assert_eq!(
         r.snapshot(&p.attempt).unwrap().sequence,
         published.last().unwrap().sequence
