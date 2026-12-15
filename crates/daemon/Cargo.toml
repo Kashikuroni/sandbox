@@ -15,8 +15,11 @@ test-support = []
 sandbox_core.workspace = true
 sandbox_checks.workspace = true
 sandbox_protocol.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]
 serde.workspace = true
