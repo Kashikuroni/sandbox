@@ -14,3 +14,6 @@ sandbox_telemetry.workspace = true
 sandbox_settings.workspace = true
 sandbox_backups.workspace = true
 sandbox_sandboxes.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

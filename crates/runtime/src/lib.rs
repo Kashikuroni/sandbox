@@ -335,7 +335,10 @@ mod tests {
         let manifest = format!(
             r#"{{"generation":"pair-7-7-7","origin":null,"records":[{record},{record}]}}"#
         );
-        catalog.save_backup_manifest("legacy", &manifest)?;
+        rusqlite::Connection::open(&catalog.database)?.execute(
+            "INSERT INTO backup_pair (project_id, root, manifest) VALUES ('legacy', ?1, ?2)",
+            rusqlite::params![folder.to_str().context("Expected a text path")?, manifest],
+        )?;
         let project = Project {
             id: "legacy".into(),
             name: "Legacy".into(),

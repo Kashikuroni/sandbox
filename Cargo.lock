@@ -5636,6 +5636,7 @@ name = "sandbox_runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rusqlite",
  "sandbox_backups",
  "sandbox_core",
  "sandbox_platform",
