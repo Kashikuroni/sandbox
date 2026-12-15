@@ -389,3 +389,41 @@ fn migration_from_v4_preserves_sandbox_data() {
     drop(db);
     Store::open(scratch.database()).unwrap();
 }
+
+#[test]
+fn cleanup_retries_orphaned_logs_after_metadata_was_already_deleted() {
+    let scratch = Scratch::new();
+    let store = Store::open(scratch.database()).unwrap();
+    let orphaned = attempt("orphaned");
+    let active = attempt("still-active");
+    for attempt in [&orphaned, &active] {
+        let plan = plan(attempt.clone());
+        let snapshot = snapshot(attempt.clone(), "demo", "/work/demo");
+        RegistryStore::create(&store, &plan, &snapshot).unwrap();
+        store
+            .append(
+                attempt,
+                &task("test"),
+                &ProcessOutput::Stdout(b"log".to_vec()),
+            )
+            .unwrap();
+    }
+    let (run, attempt_id) = ids(&orphaned);
+    store
+        .db()
+        .unwrap()
+        .execute(
+            "DELETE FROM check_attempt WHERE run_id=?1 AND attempt_id=?2",
+            params![run, attempt_id],
+        )
+        .unwrap();
+    assert!(scratch.0.join("checks/logs/run-1/orphaned").exists());
+    assert_eq!(store.cleanup(0).unwrap(), 0);
+    assert!(!scratch.0.join("checks/logs/run-1/orphaned").exists());
+    assert!(scratch.0.join("checks/logs/run-1/still-active").exists());
+
+    let unrelated = scratch.0.join("checks/logs/not a run/not an attempt");
+    fs::create_dir_all(&unrelated).unwrap();
+    store.cleanup(0).unwrap();
+    assert!(unrelated.exists());
+}

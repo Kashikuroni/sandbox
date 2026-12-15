@@ -2,7 +2,9 @@
 use crate::contracts::{ProcessOutput, RunStore};
 use crate::{contracts::LogStore, tasks::RegistryStore};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use sandbox_core::tasks::{Attempt, ExecutionPlan, OutputStream, TaskError, TaskId, TaskState};
+use sandbox_core::tasks::{
+    Attempt, AttemptId, ExecutionPlan, OutputStream, RunId, TaskError, TaskId, TaskState,
+};
 use sandbox_platform::catalog::Catalog;
 use sandbox_protocol::{
     CheckContext, CheckReport, HistoryFilter, LogPage, LogRequest, RunContext, RunMetadata,
@@ -123,6 +125,62 @@ impl Store {
             .join(format!("{task}.{extension}.log"))
     }
 
+    fn remove_orphan_logs(&self) -> Result<(), TaskError> {
+        let runs = match fs::read_dir(&self.logs) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(TaskError::Unavailable),
+        };
+        for run in runs {
+            let run = run.map_err(|_| TaskError::Unavailable)?;
+            if !run
+                .file_type()
+                .map_err(|_| TaskError::Unavailable)?
+                .is_dir()
+            {
+                continue;
+            }
+            let Some(run_name) = run.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if RunId::try_from(run_name.clone()).is_err() {
+                continue;
+            }
+            for attempt in fs::read_dir(run.path()).map_err(|_| TaskError::Unavailable)? {
+                let attempt = attempt.map_err(|_| TaskError::Unavailable)?;
+                if !attempt
+                    .file_type()
+                    .map_err(|_| TaskError::Unavailable)?
+                    .is_dir()
+                {
+                    continue;
+                }
+                let Some(attempt_name) = attempt.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if AttemptId::try_from(attempt_name.clone()).is_err() {
+                    continue;
+                }
+                let exists = self
+                    .db()?
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM check_attempt WHERE run_id=?1 AND attempt_id=?2)",
+                        params![run_name, attempt_name],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|_| TaskError::Internal)?;
+                if !exists {
+                    match fs::remove_dir_all(attempt.path()) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(TaskError::Unavailable),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn cleanup(&self, finished_before_ms: u64) -> Result<usize, TaskError> {
         let attempts = {
             let mut db = self.db()?;
@@ -154,14 +212,22 @@ impl Store {
             tx.commit().map_err(|_| TaskError::Internal)?;
             attempts
         };
+        let mut failed = false;
         for (run, attempt) in &attempts {
             match fs::remove_dir_all(self.logs.join(run).join(attempt)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err(TaskError::Unavailable),
+                Err(_) => failed = true,
             }
         }
-        Ok(attempts.len())
+        if self.remove_orphan_logs().is_err() {
+            failed = true;
+        }
+        if failed {
+            Err(TaskError::Unavailable)
+        } else {
+            Ok(attempts.len())
+        }
     }
 }
 
