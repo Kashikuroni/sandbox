@@ -5601,6 +5601,7 @@ dependencies = [
 name = "sandbox_daemon"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sandbox_checks",
  "sandbox_client",
  "sandbox_core",
@@ -6765,6 +6766,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2 0.6.5",
  "tokio-macros",
  "windows-sys 0.61.2",
