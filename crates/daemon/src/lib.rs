@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod ipc;
 #[cfg(unix)]
 pub mod lifecycle;
+pub mod scheduler;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
