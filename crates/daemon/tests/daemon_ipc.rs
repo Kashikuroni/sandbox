@@ -7,6 +7,7 @@ use sandbox_protocol::{
 use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command as Process},
     time::{Duration, Instant},
@@ -86,6 +87,64 @@ async fn ready(instance: &mut Instance) -> DaemonInfo {
     })
     .await
     .expect("daemon readiness timeout")
+}
+
+#[tokio::test]
+async fn daemon_recovers_after_accept_runs_out_of_descriptors() {
+    let directory = PathBuf::from(format!("/tmp/sandboxd-fd-test-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let socket = directory.join("control.sock");
+    let mut command = Process::new(env!("CARGO_BIN_EXE_sandboxd"));
+    command.arg("--socket").arg(&socket);
+    // SAFETY: the hook only calls setrlimit in the child before exec.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 24,
+                rlim_max: 24,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut instance = Instance {
+        child: command.spawn().unwrap(),
+        socket,
+    };
+    let initial = ready(&mut instance).await;
+    let mut clients = Vec::new();
+    for _ in 0..sandbox_daemon::ipc::MAX_CONNECTIONS {
+        let mut client = UnixStream::connect(&instance.socket).await.unwrap();
+        match timeout(
+            Duration::from_millis(500),
+            exchange(&mut client, DaemonCommand::Status),
+        )
+        .await
+        {
+            Ok(Ok(info)) => {
+                assert_eq!(info, initial);
+                clients.push(client);
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(!clients.is_empty());
+    assert!(clients.len() < sandbox_daemon::ipc::MAX_CONNECTIONS);
+    assert!(instance.child.try_wait().unwrap().is_none());
+    drop(clients);
+    assert_eq!(ready(&mut instance).await, initial);
+    assert_eq!(
+        send(&instance.socket, DaemonCommand::Stop)
+            .await
+            .unwrap()
+            .status,
+        DaemonStatus::Stopping
+    );
 }
 
 #[tokio::test]

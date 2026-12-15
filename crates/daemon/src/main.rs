@@ -37,16 +37,19 @@ impl RequestHandler for Control {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
     let endpoint = lifecycle::endpoint_from_args(std::env::args_os().skip(1))?;
-    lifecycle::run(
-        endpoint,
-        ipc::MAX_CONNECTIONS,
-        |stream, control| async move {
-            if let Err(error) = ipc::serve_connection(stream, &Control(control)).await {
+    let subscription_slots =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(ipc::MAX_SUBSCRIPTIONS));
+    lifecycle::run(endpoint, ipc::MAX_CONNECTIONS, |stream, control| {
+        let subscription_slots = subscription_slots.clone();
+        async move {
+            if let Err(error) =
+                ipc::serve_connection(stream, &Control(control), &subscription_slots).await
+            {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "sandboxd: {error}");
             }
-        },
-    )
+        }
+    })
     .await
 }
 

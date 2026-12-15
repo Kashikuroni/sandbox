@@ -6,9 +6,14 @@ use sandbox_protocol::{
     framing::{FRAME_TIMEOUT, FrameError, ServerMessage, decode_request, read_frame, write_frame},
 };
 use std::{fmt, io};
-use tokio::{net::UnixStream, sync::mpsc, time::timeout};
+use tokio::{
+    net::UnixStream,
+    sync::{Semaphore, mpsc},
+    time::timeout,
+};
 
 pub const MAX_CONNECTIONS: usize = 32;
+pub const MAX_SUBSCRIPTIONS: usize = MAX_CONNECTIONS - 4;
 
 pub trait RequestHandler: Send + Sync {
     fn handle(&self, id: &RequestId, command: Command) -> Result<Dispatch, TaskError>;
@@ -73,6 +78,7 @@ impl From<FrameError> for ConnectionError {
 pub async fn serve_connection(
     mut stream: UnixStream,
     handler: &impl RequestHandler,
+    subscription_slots: &Semaphore,
 ) -> Result<(), ConnectionError> {
     let peer = stream
         .peer_cred()
@@ -83,12 +89,12 @@ pub async fn serve_connection(
     }
     let (mut reader, mut writer) = stream.split();
     let mut subscription: Option<(RequestId, mpsc::Receiver<Event>)> = None;
-    let mut first_frame = true;
+    let mut subscription_slot = None;
     loop {
         // Keep the frame reader alive across event writes, including a partial frame.
-        let is_first = first_frame;
+        let has_subscription = subscription.is_some();
         let read = async {
-            if is_first {
+            if !has_subscription {
                 return timeout(FRAME_TIMEOUT, read_frame(&mut reader))
                     .await
                     .map_err(|_| FrameError::Timeout)?;
@@ -119,7 +125,6 @@ pub async fn serve_connection(
             let Some(payload) = frame? else { return Ok(()) };
             break payload;
         };
-        first_frame = false;
         let request = match decode_request(&payload)? {
             Ok(request) => request,
             Err(response) => {
@@ -128,10 +133,22 @@ pub async fn serve_connection(
             }
         };
         let id = request.id;
-        let (result, events, after_reply) = match handler.handle(&id, request.command) {
+        let (mut result, mut events, after_reply) = match handler.handle(&id, request.command) {
             Ok(dispatch) => (Ok(dispatch.reply), dispatch.events, dispatch.after_reply),
             Err(error) => (Err(error.into()), None, None),
         };
+        if events.is_some() && subscription_slot.is_none() {
+            match subscription_slots.try_acquire() {
+                Ok(permit) => subscription_slot = Some(permit),
+                Err(_) => {
+                    events = None;
+                    result = Err(ErrorResponse {
+                        code: ErrorCode::Unavailable,
+                        message: "Too many active IPC subscriptions".into(),
+                    });
+                }
+            }
+        }
         let response = ServerMessage::Response(Response {
             version: VERSION,
             id: id.clone(),
