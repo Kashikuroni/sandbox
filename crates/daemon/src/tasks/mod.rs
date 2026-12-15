@@ -101,27 +101,40 @@ impl Registry {
         Ok(())
     }
 
+    fn load_entry<'a>(
+        &self,
+        entries: &'a mut BTreeMap<Key, Entry>,
+        attempt: &Attempt,
+    ) -> Result<Option<&'a mut Entry>, TaskError> {
+        use std::collections::btree_map::Entry as MapEntry;
+        match entries.entry(key(attempt)) {
+            MapEntry::Occupied(entry) => Ok(Some(entry.into_mut())),
+            MapEntry::Vacant(entry) => match self.store.load(attempt) {
+                Ok((plan, snapshot)) => {
+                    if plan.attempt != *attempt || snapshot.attempt != *attempt {
+                        return Err(TaskError::Internal);
+                    }
+                    Ok(Some(entry.insert(Entry {
+                        plan,
+                        snapshot,
+                        cancel: watch::channel(false).0,
+                    })))
+                }
+                Err(TaskError::NotFound) => Ok(None),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
     fn change<T>(
         &self,
         attempt: &Attempt,
         f: impl FnOnce(&mut Snapshot, &watch::Sender<bool>) -> Result<(T, Vec<Update>, bool), TaskError>,
     ) -> Result<T, TaskError> {
         let mut entries = self.entries.lock().map_err(|_| TaskError::Internal)?;
-        if !entries.contains_key(&key(attempt)) {
-            let (plan, snapshot) = self.store.load(attempt)?;
-            if plan.attempt != *attempt || snapshot.attempt != *attempt {
-                return Err(TaskError::Internal);
-            }
-            entries.insert(
-                key(attempt),
-                Entry {
-                    plan,
-                    snapshot,
-                    cancel: watch::channel(false).0,
-                },
-            );
-        }
-        let entry = entries.get_mut(&key(attempt)).ok_or(TaskError::NotFound)?;
+        let entry = self
+            .load_entry(&mut entries, attempt)?
+            .ok_or(TaskError::NotFound)?;
         let mut next = entry.snapshot.clone();
         let (result, updates, signal) = f(&mut next, &entry.cancel)?;
         let mut events = Vec::new();
@@ -227,23 +240,7 @@ impl TaskManager for Registry {
             }
         }
         let mut entries = self.entries.lock().map_err(|_| TaskError::Internal)?;
-        if !entries.contains_key(&key(&plan.attempt)) {
-            match self.store.load(&plan.attempt) {
-                Ok((saved_plan, snapshot)) => {
-                    entries.insert(
-                        key(&plan.attempt),
-                        Entry {
-                            plan: saved_plan,
-                            snapshot,
-                            cancel: watch::channel(false).0,
-                        },
-                    );
-                }
-                Err(TaskError::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if let Some(existing) = entries.get(&key(&plan.attempt)) {
+        if let Some(existing) = self.load_entry(&mut entries, &plan.attempt)? {
             return if existing.plan == plan
                 && existing.snapshot.metadata.context == metadata.context
                 && existing.snapshot.metadata.created_at_ms == metadata.created_at_ms
