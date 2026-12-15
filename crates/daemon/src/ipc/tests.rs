@@ -6,6 +6,13 @@ use sandbox_protocol::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::AsyncWriteExt;
 
+async fn serve_connection(
+    stream: UnixStream,
+    handler: &impl RequestHandler,
+) -> Result<(), ConnectionError> {
+    super::serve_connection(stream, handler, &Semaphore::new(MAX_SUBSCRIPTIONS)).await
+}
+
 #[derive(Default)]
 struct Handler(AtomicUsize);
 
@@ -53,6 +60,53 @@ fn assert_error(message: ServerMessage, expected_id: &str, expected_code: ErrorC
     assert_eq!(response.version, VERSION);
     assert_eq!(response.id, id(expected_id));
     assert_eq!(response.result.unwrap_err().code, expected_code);
+}
+
+#[tokio::test]
+async fn idle_connection_expires_after_a_reply() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let handler = Handler::default();
+    let (result, ()) = tokio::join!(serve_connection(server, &handler), async {
+        write_frame(&mut client, &status("status")).await.unwrap();
+        assert_error(message(&mut client).await, "status", ErrorCode::NotFound);
+        let eof = timeout(FRAME_TIMEOUT * 2, read_frame(&mut client)).await;
+        assert!(eof.unwrap().unwrap().is_none());
+    });
+    assert!(matches!(
+        result,
+        Err(ConnectionError::Frame(FrameError::Timeout))
+    ));
+}
+
+#[tokio::test]
+async fn full_subscription_limit_leaves_connection_usable() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let handler = Handler::default();
+    let slots = Semaphore::new(1);
+    let _occupied = slots.try_acquire().unwrap();
+    let (result, ()) = tokio::join!(super::serve_connection(server, &handler, &slots), async {
+        let request = Request {
+            version: VERSION,
+            id: id("subscribe"),
+            command: Command::Tasks(TaskCommand::Subscribe {
+                attempt: Attempt {
+                    run: "run".to_owned().try_into().unwrap(),
+                    id: "attempt".to_owned().try_into().unwrap(),
+                },
+                after: EventSequence(0),
+            }),
+        };
+        write_frame(&mut client, &request).await.unwrap();
+        assert_error(
+            message(&mut client).await,
+            "subscribe",
+            ErrorCode::Unavailable,
+        );
+        write_frame(&mut client, &status("status")).await.unwrap();
+        assert_error(message(&mut client).await, "status", ErrorCode::NotFound);
+        drop(client);
+    });
+    result.unwrap();
 }
 
 #[tokio::test]

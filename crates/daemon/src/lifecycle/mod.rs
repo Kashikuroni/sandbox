@@ -12,6 +12,7 @@ use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::{Duration, Instant, sleep_until};
 
 use ownership::ProfileLease;
 
@@ -107,6 +108,7 @@ where
     let (phase, mut changes) = watch::channel(Phase::Starting);
     let lifecycle = Lifecycle { endpoint, phase };
     let mut connections = JoinSet::new();
+    let mut retry_at = Instant::now();
     lifecycle.phase.send_replace(Phase::Ready);
     let phase = loop {
         let phase = *changes.borrow_and_update();
@@ -120,9 +122,17 @@ where
             _ = interrupt.recv() => lifecycle.request_stop(),
             _ = terminate.recv() => lifecycle.request_stop(),
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            result = socket.listener.accept(), if connections.len() < connection_limit => {
-                let (stream, _) = result?;
-                connections.spawn(serve(stream, lifecycle.clone()));
+            result = async {
+                sleep_until(retry_at).await;
+                socket.listener.accept().await
+            }, if connections.len() < connection_limit => {
+                match result {
+                    Ok((stream, _)) => { connections.spawn(serve(stream, lifecycle.clone())); }
+                    Err(error) if retryable_accept_error(&error) => {
+                        retry_at = Instant::now() + Duration::from_millis(100);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
     };
@@ -133,6 +143,21 @@ where
         return Err(lease.restart());
     }
     Ok(())
+}
+
+fn retryable_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EINTR
+        )
+    )
 }
 
 #[cfg(test)]
