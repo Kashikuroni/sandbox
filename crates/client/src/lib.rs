@@ -12,6 +12,7 @@ pub enum ClientError {
     /// The peer may already have executed the command. Do not retry blindly.
     OutcomeUnknown(RequestId),
     InvalidResponse,
+    Server(protocol::ErrorResponse),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,3 +35,8 @@ pub trait Client: Send + Sync {
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{ProcessLauncher, Subscription, SubscriptionItem, UnixClient};

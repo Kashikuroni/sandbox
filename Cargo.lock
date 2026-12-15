@@ -5583,7 +5583,10 @@ dependencies = [
 name = "sandbox_client"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sandbox_protocol",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
