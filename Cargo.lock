@@ -5572,6 +5572,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox_checks"
+version = "0.1.0"
+dependencies = [
+ "sandbox_core",
+ "serde",
+]
+
+[[package]]
+name = "sandbox_client"
+version = "0.1.0"
+dependencies = [
+ "sandbox_protocol",
+]
+
+[[package]]
 name = "sandbox_core"
 version = "0.1.0"
 dependencies = [
@@ -5580,6 +5595,19 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "sandbox_daemon"
+version = "0.1.0"
+dependencies = [
+ "sandbox_checks",
+ "sandbox_client",
+ "sandbox_core",
+ "sandbox_protocol",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -5596,10 +5624,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox_protocol"
+version = "0.1.0"
+dependencies = [
+ "sandbox_core",
+ "serde",
+]
+
+[[package]]
 name = "sandbox_runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rusqlite",
  "sandbox_backups",
  "sandbox_core",
  "sandbox_platform",

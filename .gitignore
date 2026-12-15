@@ -1,1 +1,36 @@
-/target
+# Cargo and local profiling
+target/
+**/*.rs.bk
+*.profraw
+*.profdata
+*.dSYM/
+
+# Python tooling and caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Local tools and editors
+/.worktrees/
+/.zcode/
+.idea/
+.vscode/*.local.json
+*.swp
+*.swo
+*~
+
+# Local configuration and logs
+.env
+.env.local
+.env.*.local
+*.log
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini

@@ -29,6 +29,10 @@ crc32fast = "1.5"
 zstd = "0.13.3"
 tar = "0.4.44"
 sandbox_core = { path = "crates/core" }
+sandbox_protocol = { path = "crates/protocol" }
+sandbox_client = { path = "crates/client" }
+sandbox_checks = { path = "crates/checks" }
+sandbox_daemon = { path = "crates/daemon" }
 sandbox_platform = { path = "crates/platform" }
 sandbox_telemetry = { path = "crates/telemetry" }
 sandbox_ui = { path = "crates/ui" }
