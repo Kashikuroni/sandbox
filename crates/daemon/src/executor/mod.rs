@@ -72,6 +72,7 @@ fn drive(
     let pid = child.id();
     let started = Instant::now();
     let mut terminating: Option<(ProcessResult, Instant)> = None;
+    let mut forced_termination = false;
     let mut exited = None;
     let mut readers_finished = 0;
     loop {
@@ -89,14 +90,7 @@ fn drive(
                 }
             }
         }
-        if let Some(status) = exited {
-            if readers_finished == 2 {
-                return Ok(terminal_result(
-                    status,
-                    terminating.map(|(result, _)| result),
-                ));
-            }
-        } else {
+        if exited.is_none() {
             if terminating.is_none() {
                 if *cancel.borrow_and_update() {
                     signal_group(pid, libc::SIGTERM);
@@ -106,14 +100,25 @@ fn drive(
                     terminating = Some((ProcessResult::TimedOut, Instant::now()));
                 }
             }
-            if let Some((_, sent_at)) = terminating
-                && sent_at.elapsed() >= TERMINATION_GRACE
-            {
-                signal_group(pid, libc::SIGKILL);
-            }
             if let Some(status) = child.try_wait()? {
                 exited = Some(status);
             }
+        }
+        if let Some((_, sent_at)) = terminating
+            && sent_at.elapsed() >= TERMINATION_GRACE
+            && !forced_termination
+        {
+            signal_group(pid, libc::SIGKILL);
+            forced_termination = true;
+        }
+        if let Some(status) = exited
+            && readers_finished == 2
+            && (terminating.is_none() || forced_termination)
+        {
+            return Ok(terminal_result(
+                status,
+                terminating.map(|(result, _)| result),
+            ));
         }
         thread::sleep(POLL_INTERVAL);
     }

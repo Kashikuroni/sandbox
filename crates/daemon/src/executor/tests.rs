@@ -195,3 +195,24 @@ fn timeout_terminates_a_process_that_ignores_sigterm() {
     assert_eq!(run(spec).0, ProcessResult::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn cancellation_kills_a_descendant_that_closed_output_before_sigkill() {
+    let scratch = Scratch::new("detached-cancel");
+    let pid_file = scratch.0.join("child.pid");
+    let spec = shell(&format!(
+        "(trap '' TERM; exec </dev/null >/dev/null 2>&1; while :; do sleep 1; done) & echo $! > '{}'; wait",
+        pid_file.display()
+    ));
+    let (sender, cancel) = watch::channel(false);
+    let worker = thread::spawn(move || ProcessExecutor.execute(&spec, cancel, &mut |_| {}));
+    wait_for_file(&pid_file);
+    let pid: i32 = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    sender.send(true).unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), ProcessResult::Cancelled);
+    wait_for_exit(pid);
+}
