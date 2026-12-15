@@ -1,5 +1,6 @@
 //! Interfaces for daemon components. Assembly and transport live outside the task engine.
 pub mod contracts;
+pub mod events;
 #[cfg(unix)]
 pub mod executor;
 #[cfg(unix)]
