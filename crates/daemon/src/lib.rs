@@ -1,5 +1,7 @@
 //! Interfaces for daemon components. Assembly and transport live outside the task engine.
 pub mod contracts;
+#[cfg(unix)]
+pub mod ipc;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
