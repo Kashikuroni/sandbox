@@ -15,7 +15,21 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
+const CHECKS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS check_attempt(
+        run_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        plan TEXT NOT NULL,
+        snapshot TEXT NOT NULL,
+        context TEXT NOT NULL,
+        report TEXT,
+        state TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        finished_at_ms INTEGER,
+        PRIMARY KEY(run_id, attempt_id)
+    );
+    CREATE INDEX IF NOT EXISTS check_attempt_finished
+        ON check_attempt(state, finished_at_ms);";
 
 #[derive(Clone)]
 pub struct Catalog {
@@ -108,6 +122,7 @@ impl Catalog {
                 CREATE TABLE IF NOT EXISTS backup_pair(project_id TEXT PRIMARY KEY, root TEXT NOT NULL DEFAULT '', manifest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS project_state(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);",
             )?;
+            tx.execute_batch(CHECKS_SCHEMA)?;
             let identity = (
                 crate::docker::nonce()?,
                 crate::docker::nonce()?,
@@ -193,6 +208,13 @@ impl Catalog {
                         params![serde_json::to_string(&config)?],
                     )?;
                 }
+                tx.pragma_update(None, "user_version", 4)?;
+                tx.commit()?;
+            }
+            let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version == 4 {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute_batch(CHECKS_SCHEMA)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }

@@ -7,6 +7,7 @@ pub mod ipc;
 #[cfg(unix)]
 pub mod lifecycle;
 pub mod scheduler;
+pub mod storage;
 
 pub mod tasks;
 
